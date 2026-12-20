@@ -1,0 +1,40 @@
+TriLink 0.11.0 Beta 1  |  Windows x64  |  Android 0.9.0
+English instructions follow the Chinese section.
+
+首次连接
+1. 把整个 TriLink 文件夹解压到可信的本机固定磁盘。保留 app 目录。
+2. 打开 TriLink.exe。按需要选择功能。缺少 ADB 时，点「配置指引」，
+   按 app\tools\README.txt 放入 Google 官方平台工具，点「重新检测」。
+3. 在安卓 8 或更高版本的手机上确认来源后安装 TriLink.apk。
+   使用独立下载的 APK 也可以。仅电脑端测试包不含 APK。
+4. 用 USB 数据线连接，开启开发者选项中的 USB 调试，仅授权可信的电脑。
+   点「连接手机」，核对两端的配对码和功能后同意。权限由你在手机上确认。
+
+日常使用
+• 只用手机播放，系统输出保留在耳机或显示器，TriLink 内选「仅手机」。
+  手机端未就绪或设备不支持独播时，检查电脑提示，避免意外外放。
+• 三路同时用时，会议软件的输入选择 CABLE Output，摄像头选 OBS Virtual Camera。
+  不要把播放器输出指定到 VB-CABLE。只听声音或预览画面无需安装这两个驱动。
+• 「水平镜像」影响预览和会议画面。高负载时关闭预览，停用闲置通道。
+• 点 × 收进托盘后采集可能继续。选择「断开连接」或「退出」结束传输。
+  已借用的默认播放设备和临时静音会尝试恢复。手动操作优先。
+• 不要分享调试授权、控制台链接或配对码。桌面程序未做发布者签名。
+
+Quick start
+1. Extract the entire folder to a trusted local fixed drive and launch TriLink.exe.
+   The interface is in Simplified Chinese. Keep the app folder beside the executable.
+2. If ADB is missing, open 配置指引 (Setup). Follow app\tools\README.txt and
+   choose 重新检测 (Check again). Use a verified copy of TriLink.apk on Android 8+.
+   The desktop CI test kit omits the APK. The release ZIP includes it.
+3. Connect one phone by USB data cable. Enable USB debugging and authorize only
+   your own computer. Choose 连接手机 (Connect), compare both codes and channels,
+   then choose 同意连接 (Accept). Grant permissions on the phone as needed.
+4. 电脑声音 sends PC audio to the phone. 麦克风 and 摄像头 enable phone input.
+   Select 仅手机 for phone playback only. Keep your regular speakers or headphones
+   as the Windows default. Listen locally first if an endpoint fallback is reported.
+5. For conferencing, install VB-CABLE and OBS Virtual Camera as needed, then select
+   CABLE Output and OBS Virtual Camera in the receiving app. Avoid playing audio
+   into VB-CABLE while using it as a microphone. 水平镜像 also flips meeting output.
+6. Close unused previews. The × button keeps the session running in the system tray.
+   Choose 断开连接 or 退出 to disconnect or exit. Check Windows sound if interrupted.
+   Never share console URLs or pairing codes. The Windows executable is unsigned.

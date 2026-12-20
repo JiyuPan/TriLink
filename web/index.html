@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<link rel="icon" href="data:,"><title>TriLink · 电脑控制台</title><link rel="stylesheet" href="/style.css"><script src="/host.js" defer></script></head>
+<body><main class="host">
+<header><strong><i></i>TriLink <span class="ver">0.11.0</span></strong><div class="row"><span id="badge">正在启动</span>
+<button class="secondary compact" id="quit">退出程序</button></div></header>
+<div class="grid"><section><div class="screen"><img id="preview" alt="手机画面预览" decoding="async" hidden>
+<div id="placeholder"><svg width="55" height="55" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="11" width="29" height="26" rx="6"/><path d="M32 20L44 13V35L32 28Z"/></svg><b id="empty">等待手机</b></div>
+<small id="spec">USB · 本地传输</small><small id="fps">—</small></div>
+<div class="row"><div class="sub" id="capture"></div><div class="row" id="previewRow" hidden>
+<label class="sub">显示预览<input id="showPreview" type="checkbox"></label>
+<select id="previewFps" aria-label="网页预览帧率" disabled><option value="30">流畅 · 30 fps</option><option value="12">节能 · 12 fps</option></select></div></div>
+<div id="msg" aria-live="polite">正在检查主程序…</div>
+<label class="sub" id="clientRow" hidden>手机端<select id="client"><option value="native">TriLink APK · 可息屏</option><option value="web">网页版 · 备用</option></select></label>
+<article id="setupHelp" hidden>
+<div class="row"><strong>连接准备</strong><button id="recheck" class="compact secondary">重新检测</button></div>
+<p id="usbHelp" hidden></p>
+<p id="adbHelp" hidden>未找到 ADB。下载 Windows 版 <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank" rel="noreferrer noopener">Android 平台工具</a>，解压后将 adb.exe、AdbWinApi.dll 和 AdbWinUsbApi.dll 放入 TriLink 的 <code>app\tools</code> 文件夹。</p>
+<p id="apkHelp" hidden>未检测到可用的手机端。请启用 TriLink，或将程序目录中的 <code>TriLink.apk</code> 传到手机后点开安装。也可在上方选择「网页版」。</p>
+<p id="cableHelp" hidden>下载 Windows 版 <a href="https://vb-audio.com/Cable/" target="_blank" rel="noreferrer noopener">VB-CABLE</a>，解压后以管理员身份运行 VBCABLE_Setup_x64.exe，选择 Install Driver，按提示重启电脑。</p>
+<p id="obsHelp" hidden>要在会议软件中使用手机画面，请安装 Windows 版 <a href="https://obsproject.com/download" target="_blank" rel="noreferrer noopener">OBS Studio</a>，在会议软件中选择 OBS Virtual Camera。</p>
+</article>
+<div class="row"><button id="repair" hidden>连接 USB 手机</button><button id="allow" hidden>同意连接</button><button id="stop" class="danger" hidden>断开</button></div>
+<div class="sub" id="note" role="status"></div>
+<label class="sub" id="dimRow" hidden><span id="dimLabel">连接后手机使用暗色省电界面</span><input type="checkbox" id="dim"></label>
+</section>
+<aside>
+<article><label>手机摄像头<input type="checkbox" id="useCamera"></label><p id="camera">等待连接</p>
+<div id="camOptions" hidden><div class="opts"><select id="lens" aria-label="镜头"><option value="environment">后置镜头</option><option value="user">前置镜头</option></select>
+<select id="quality" aria-label="画质"><option value="720">720p</option><option value="1080">1080p</option><option id="ultra" value="ultra">1080p 高码率</option></select>
+<select id="codec" aria-label="编码"><option value="auto">自动编码</option><option value="jpeg">兼容 JPEG</option></select></div>
+<label class="sub">省电模式 · 上限 15 fps<input type="checkbox" id="eco"></label></div>
+<label class="sub" id="mirrorRow" hidden>水平镜像 · 预览和虚拟摄像头<input type="checkbox" id="mirror"></label></article>
+<article><label>手机麦克风<input type="checkbox" id="useMic"></label><p id="mic">等待连接</p><meter id="micLevel" aria-label="麦克风电平" min="0" max="100" hidden></meter>
+<label class="sub" id="aecRow" hidden>回声消除与降噪 · 关闭优先原声<input id="aec" type="checkbox" checked></label>
+<button class="compact secondary" hidden id="mute">静音麦克风</button></article>
+<article><label>电脑声音传到手机<input type="checkbox" id="useSpeaker" checked></label><p id="speaker">系统默认播放设备</p><meter id="speakerLevel" aria-label="播放电平" min="0" max="100" hidden></meter>
+<label class="sub" id="routeRow" hidden>声音输出<select id="route"><option value="phone" id="phoneRoute" selected>仅手机 · 临时静音电脑</option><option value="both">电脑与手机</option><option value="pc">仅电脑 / 显示器耳机</option><option value="system" id="systemRoute" disabled>跟随 Windows · VB-CABLE</option></select></label>
+<p id="routeNote" class="sub" hidden></p>
+<button class="compact secondary" id="cableGuide" aria-controls="setupHelp" hidden>如何启用「跟随 Windows」</button>
+<label class="sub" id="systemRow" hidden>手机媒体音量 <output id="systemVal"></output><input id="systemVolume" type="range" min="0" max="100"></label>
+<label class="sub" id="stableRow">优先连续播放<input type="checkbox" id="stable" checked></label></article>
+</aside></div>
+<article class="instrument"><strong>主程序占用</strong><p id="resource">正在采样…</p>
+<div class="sub" id="duration"></div><div class="sub" id="stats"></div></article>
+<details id="manual" hidden><summary>手动连接手机网页版</summary>
+<p>解锁手机，确认 USB 调试已授权。如果转发已建立，可在手机浏览器输入下方地址，再手动点击连接。请勿分享链接。</p><code id="url"></code></details>
+<footer>会议软件可选择 OBS Virtual Camera 和 CABLE Output。关闭网页不会中断传输，关闭电脑窗口会收起到通知区域。要结束程序，请点「退出程序」。</footer>
+</main></body></html>

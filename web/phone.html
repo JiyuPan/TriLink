@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,"><title>TriLink · 手机</title><link rel="stylesheet" href="/style.css"><script src="/phone.js" defer></script></head>
+<body><main class="phone">
+<header><strong><i></i>TriLink</strong><span id="badge">手机端</span></header>
+<div id="dimChannels"></div>
+<div class="screen"><video id="video" muted playsinline autoplay hidden></video><b id="empty">准备连接电脑</b>
+<small id="spec">USB · 本地传输</small></div>
+<div aria-live="polite" id="msg">选择需要的功能，连接后在电脑上核对配对码。</div>
+<fieldset id="setup">
+<label>摄像头 <input type="checkbox" id="camera"></label>
+<div class="opts"><select id="lens" aria-label="镜头"><option value="environment">后置镜头</option><option value="user">前置镜头</option></select>
+<select id="quality" aria-label="画质"><option value="720">720p · 流畅</option><option value="1080">1080p · 高清</option></select>
+<select id="codec" aria-label="编码"><option value="auto">自动编码</option><option value="jpeg">兼容 JPEG</option></select></div>
+<label class="sub">省电模式 · 视频上限 15 fps <input type="checkbox" id="eco"></label>
+<label>麦克风 <input type="checkbox" id="mic"></label>
+<label class="sub">回声消除和降噪 <input type="checkbox" id="aec" checked></label>
+<label>播放电脑声音 <input type="checkbox" id="speaker" checked></label>
+<label class="sub">优先连续播放 · 增加音频缓冲 <input type="checkbox" id="stable" checked></label>
+<label class="sub">连接后使用暗色省电界面<input type="checkbox" id="dim"></label>
+</fieldset>
+<button hidden id="resume">点此启用音频</button>
+<div class="row"><button id="start">连接电脑</button><button class="secondary" id="mute" hidden>静音麦克风</button>
+<button class="secondary" id="shade" hidden>暗色省电</button>
+<button class="danger" id="stop" hidden>断开</button></div>
+<footer>请保持页面在前台。建议横放手机，外放时先用低音量。</footer>
+</main></body></html>

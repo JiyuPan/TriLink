@@ -1,0 +1,19 @@
+TriLink | USB 工具 / USB tools
+
+已安装 Android SDK 时通常无需复制。否则，从 Google 官网下载 Windows 版
+SDK Platform-Tools，阅读并接受适用的许可。将同一版本的以下三个文件放入
+这个文件夹。回到 TriLink 点「重新检测」。
+
+If the Android SDK is already installed, try connecting first. Otherwise,
+download the official Windows SDK Platform-Tools from Google, review its
+license and extract these three files from the same version here.
+
+    adb.exe
+    AdbWinApi.dll
+    AdbWinUsbApi.dll
+
+https://developer.android.com/tools/releases/platform-tools
+
+使用可信的本机固定磁盘目录，不要混用不同版本。只向可信电脑授权 USB 调试。
+Use a trusted directory on a local fixed drive. Avoid junctions and network
+shares. Authorize USB debugging only on computers you trust.
