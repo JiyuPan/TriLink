@@ -102,6 +102,35 @@ Caps device(const Str& rear, const Str& front="[]", int revision=1) {
         + ",\"environment\":" + rear + ",\"user\":" + front + "}"));
 }
 
+void playbackVolume() {
+    PlaybackVolume volume;
+    View view;
+    auto report = [](int value, bool mute, int ack) {
+        Obj result;
+        put(result, L"systemVolume", value);
+        put(result, L"speakerMuted", mute);
+        put(result, L"volumeAck", ack);
+        return result;
+    };
+    check(volume.report(view, report(27, false, 0), 1), "Initial phone volume");
+    auto id = volume.submit(view, 17, false, 2, true);
+    check(volume.waiting && id > 0, "Startup volume barrier");
+    check(!volume.report(view, report(27, false, 0), 3) && view.systemVolume == 17 &&
+          volume.waiting, "Stale heartbeat cannot overwrite a new command");
+    volume.report(view, report(17, false, id), 4);
+    check(!volume.waiting && !volume.refused, "Acknowledged volume");
+    id = volume.submit(view, 17, true, 5);
+    volume.report(view, report(17, false, id), 6);
+    check(volume.refused && volume.waiting, "Unconfirmed mute keeps playback blocked");
+    volume.reset(view);
+    check(!volume.waiting && !volume.precise && view.systemVolume == -1, "Reconnect reset");
+    int n = 99;
+    bool muted = true;
+    check(PlaybackVolume::key(VK_VOLUME_UP, n, muted) && n == 100 && !muted, "Key upper bound");
+    check(PlaybackVolume::key(VK_VOLUME_MUTE, n, muted) && muted && n == 100, "Mute preserves volume");
+    std::puts("PASS: volume acknowledgement, stale reports, mute and keyboard");
+}
+
 void modes() {
     Settings s = selection(4);
     const Str rear = "[[1280,720,60,12000000],[1920,1080,60,24000000],[3840,2160,30,40000000]]";
@@ -183,6 +212,7 @@ int main() {
     try {
         tests::usb();
         tests::permissions();
+        tests::playbackVolume();
         tests::modes();
         tests::limits();
         result=0;

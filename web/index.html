@@ -3,7 +3,7 @@
 <meta http-equiv="x-dns-prefetch-control" content="off">
 <link rel="icon" href="data:,"><title>TriLink · 电脑控制台</title><link rel="stylesheet" href="/style.css"><script src="/host.js" defer></script></head>
 <body><main class="host">
-<header><strong><i></i>TriLink <span class="ver">0.11.0</span></strong><div class="row"><span id="badge">正在启动</span>
+<header><strong><i></i>TriLink <span class="ver">0.14.1</span></strong><div class="row"><span id="badge">正在启动</span>
 <button class="secondary compact" id="quit">退出程序</button></div></header>
 <div class="grid"><section><div class="screen"><img id="preview" alt="手机画面预览" decoding="async" hidden>
 <div id="placeholder"><svg width="55" height="55" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="11" width="29" height="26" rx="6"/><path d="M32 20L44 13V35L32 28Z"/></svg><b id="empty">等待手机</b></div>
@@ -36,10 +36,10 @@
 <label class="sub" id="aecRow" hidden>回声消除与降噪 · 关闭优先原声<input id="aec" type="checkbox" checked></label>
 <button class="compact secondary" hidden id="mute">静音麦克风</button></article>
 <article><label>电脑声音传到手机<input type="checkbox" id="useSpeaker" checked></label><p id="speaker">系统默认播放设备</p><meter id="speakerLevel" aria-label="播放电平" min="0" max="100" hidden></meter>
-<label class="sub" id="routeRow" hidden>声音输出<select id="route"><option value="phone" id="phoneRoute" selected>仅手机 · 临时静音电脑</option><option value="both">电脑与手机</option><option value="pc">仅电脑 / 显示器耳机</option><option value="system" id="systemRoute" disabled>跟随 Windows · VB-CABLE</option></select></label>
+<label class="sub" id="routeRow" hidden>声音输出<select id="route"><option value="system" id="systemRoute" disabled>跟随 Windows</option><option value="phone" id="phoneRoute" selected>仅手机</option><option value="pc">仅电脑 / 耳机</option><option value="both">电脑与手机</option></select></label>
 <p id="routeNote" class="sub" hidden></p>
 <button class="compact secondary" id="cableGuide" aria-controls="setupHelp" hidden>如何启用「跟随 Windows」</button>
-<label class="sub" id="systemRow" hidden>手机媒体音量 <output id="systemVal"></output><input id="systemVolume" type="range" min="0" max="100"></label>
+<label class="sub" id="systemRow" for="systemVolume" hidden><span id="volumeLabel">手机媒体音量</span> <output id="systemVal" for="systemVolume"></output><input id="systemVolume" type="range" min="0" max="100"></label>
 <label class="sub" id="stableRow">优先连续播放<input type="checkbox" id="stable" checked></label></article>
 </aside></div>
 <article class="instrument"><strong>主程序占用</strong><p id="resource">正在采样…</p>

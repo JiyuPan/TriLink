@@ -25,7 +25,7 @@ Install [JDK 17](https://adoptium.net/temurin/releases/?version=17) and an [Andr
 pwsh -NoProfile -File ./scripts/build-android.ps1
 ```
 
-The default result is an aligned, unsigned `build/android/TriLink-unsigned.apk`. For a disposable test installation, add `-DebugSign`. This also creates `TriLink-debug.apk` with a new temporary certificate. A debug build cannot replace an existing installation signed with another key. Use a separate test device or profile. Keep official signing materials out of the repository.
+The build runs the device-free volume tests against the compiled Android classes. Test code stays outside the APK. The default result is an aligned, unsigned `build/android/TriLink-unsigned.apk`. For a disposable test installation, add `-DebugSign`. This also creates `TriLink-debug.apk` with a new temporary certificate. A debug build cannot replace an existing installation signed with another key. Use a separate test device or profile. Keep official signing materials out of the repository.
 
 For custom tool locations, pass `-SdkRoot` or both `-BuildTools` (directory) and `-AndroidJar` (file). The script accepts `-JavaHome` and `-OutDir`. The minimum Android API is 26, target API 35. A Camera2 deprecation warning is expected from the current compatibility path.
 

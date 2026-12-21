@@ -105,6 +105,10 @@ try {
     Invoke-BuildTool $javac ($toolVm + @('-encoding','UTF-8','-source','8','-target','8',
         '-bootclasspath',$boot,'-d','classes') + $sources)
     Invoke-BuildTool $jar ($toolVm + @('cf','classes.jar','-C','classes','.'))
+    # Run the volume tests against the compiled app classes, outside the APK.
+    $test = Require-BuildFile (Get-BuildPath (Join-Path $PSScriptRoot '../tests/PlaybackLevelTest.java'))
+    Invoke-BuildTool $javac ($toolVm + @('-encoding','UTF-8','-cp','classes','-d','.', $test))
+    Invoke-BuildTool $java ($vm + @('-cp',('.' + [IO.Path]::PathSeparator + 'classes'),'io.trilink.usb.PlaybackLevelTest'))
     Invoke-BuildTool $java ($vm + @('-Xmx384m','-cp',$d8,'com.android.tools.r8.D8',
         '--release','--thread-count','1','--min-api','26','--lib',$platform,'--output','dex','classes.jar'))
     $apk = [IO.Compression.ZipFile]::Open((Join-Path $scratch 'base.apk'), 'Update')

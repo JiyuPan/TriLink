@@ -1,6 +1,16 @@
 # Changelog
 
-## v0.11.0-beta.1 · Local release candidate
+## v0.14.1-beta.1
+
+Windows 0.14.1 pairs with Android 0.11.0. Update both ends for the new playback controls.
+
+- Follow the Windows output picker when VB-CABLE is available. Keep independent device levels and return to an available local output on disconnect when TriLink controls routing.
+- Preserve precise phone volume targets across Android volume steps. Reject stale volume reports and hold audio while startup volume or mute is awaiting confirmation.
+- Stop transmitting sustained digital silence after the playback tail. Resume on the next non-silent block.
+- Combine pending desktop status notifications and share the most recent preview frame between native and web viewers.
+- Keep the pairing screen awake briefly and offer an optional keep-awake setting for the current foreground session.
+
+## v0.11.0-beta.1
 
 Desktop 0.11.0 pairs with the Android 0.9.0 companion. The interface is in Simplified Chinese.
 

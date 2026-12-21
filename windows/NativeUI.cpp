@@ -29,8 +29,16 @@ using std::string;
 
 constexpr wchar_t WindowClass[] = L"TriLink.NativeConsole";
 constexpr wchar_t InstanceName[] = L"Local\\TriLink.NativeConsole.18765";
-constexpr UINT TrayMessage=WM_APP+37, RestoreMessage=WM_APP+38, ExitMessage=WM_APP+39;
+constexpr UINT TrayMessage=WM_APP+37, RestoreMessage=WM_APP+38, ExitMessage=WM_APP+39, RefreshRoute=WM_APP+40;
 constexpr UINT TrayOpen=1, TrayStop=2, TrayQuit=3;
+constexpr UINT volumeButton(LPARAM l) {
+    switch (GET_APPCOMMAND_LPARAM(l)) {
+        case APPCOMMAND_VOLUME_UP: return VK_VOLUME_UP;
+        case APPCOMMAND_VOLUME_DOWN: return VK_VOLUME_DOWN;
+        case APPCOMMAND_VOLUME_MUTE: return VK_VOLUME_MUTE;
+        default: return 0;
+    }
+}
 constexpr DWORD WindowStyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 constexpr int Width = 456, Inset = 36, Inner = Width - Inset * 2, MaxHeight = 740;
 constexpr COLORREF
@@ -56,8 +64,8 @@ struct Control {
 };
 struct Choice { const char* key; const wchar_t* label; };
 constexpr Choice Routes[] = {
-    {"phone", L"仅手机 · 临时静音电脑"}, {"both", L"电脑与手机"},
-    {"pc", L"仅电脑 / 显示器耳机"}, {"system", L"跟随 Windows · VB-CABLE"}
+    {"system", L"跟随 Windows"}, {"phone", L"仅手机"},
+    {"pc", L"仅电脑 / 耳机"}, {"both", L"电脑与手机"}
 };
 constexpr Choice Formats[] = {
     {"auto", L"自动 · 均衡"}, {"720", L"720p"}, {"1080", L"1080p"},
@@ -155,12 +163,24 @@ struct Console {
     std::array<HFONT, FaceCount> fonts{};
     View state;
     Settings options;
+    string setupRoute; // Explicit connection preference, independent of live device changes.
     std::vector<string> formats, routes;
     bool minimized = false, hidden = false, closing = false, arranging = false, preview = false;
     bool tray = false, trayV4 = false, pendingSpecs = false;
     UINT taskbarCreated = 0;
     bool subscribed = false, dragging = false, submitted = false;
-    ULONGLONG confirmAfter = 0, volumeUntil = 0, nextMeter = 0;
+    ULONGLONG confirmAfter = 0, nextMeter = 0;
+    bool keysWanted = false;
+    unsigned keysActive = 0;
+    void syncKeys(bool enable) {
+        if (keysWanted==enable) return;
+        keysWanted=enable;
+        keysActive=0;
+        for (int key : {VK_VOLUME_UP,VK_VOLUME_DOWN,VK_VOLUME_MUTE}) {
+            if (!enable) UnregisterHotKey(window,key);
+            else if (RegisterHotKey(window,key,key==VK_VOLUME_MUTE?MOD_NOREPEAT:0,key)) ++keysActive;
+        }
+    }
     int shownLevel = -1;
     int slider = -1, bottom = 0, previewY = 0, previewH = 0, height = 0, hintH = 42;
     UINT dpi = 96;
@@ -251,7 +271,7 @@ struct Console {
             add(id,L"COMBOBOX",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,name);
         };
         label(Brand,L"TriLink",Logo);
-        label(Version,L"0.11.0",Small,Muted);
+        label(Version,L"0.14.1",Small,Muted);
         button(Specs,L"检测规格");
         button(Web,L"网页版");
         label(Title,L"",Heading);
@@ -492,8 +512,6 @@ struct Console {
         subscribed=want;
         if (!want) {
             thumb.clear();
-            state.jpeg.clear();
-            state.jpegSeq=0;
         }
         host->preview(want);
     }
@@ -508,11 +526,12 @@ struct Console {
             value += state.muted ? L"  ·  已静音" : L"   "+std::to_wstring(std::clamp(state.micLevel,0,100))+L"%";
             text(Meter,value);
         }
-        if (state.opt.speaker && state.systemVolume>=0 && !dragging &&
-            now>=volumeUntil && slider!=state.systemVolume) {
-            slider=std::clamp(state.systemVolume,0,100);
-            send(Volume,TBM_SETPOS,TRUE,slider);
-            text(Value,std::to_wstring(slider)+L"%");
+        if (state.opt.speaker && state.systemVolume>=0 && !dragging) {
+            if (slider!=state.systemVolume) {
+                slider=std::clamp(state.systemVolume,0,100);
+                send(Volume,TBM_SETPOS,TRUE,slider);
+            }
+            text(Value,state.speakerMuted ? L"静音" : std::to_wstring(slider)+L"%");
         }
     }
     void syncButtons(const Settings& opt) const {
@@ -530,6 +549,10 @@ struct Console {
         const bool busy=state.busy || submitted || state.switching;
         const bool waiting=state.phase=="waiting";
         const bool live=state.phase=="active" && (state.live || state.switching);
+        if (setup) {
+            options.route=setupRoute.empty() ? (state.cable ? "system" : "phone") : setupRoute;
+            if (options.mic && options.route=="system") options.route="phone";
+        }
         const Settings& opt=setup ? options : state.opt;
         const auto selected=channels(opt);
         const bool check=setup&&!state.checking&&needsSetup();
@@ -570,8 +593,11 @@ struct Console {
             if (opt.speaker) {
                 if (state.route=="phone") hint=L"声音由手机播放，电脑默认输出已临时静音。";
                 if (state.route=="both") hint=L"电脑和手机同步播放。";
-                if (state.route=="pc") hint=L"已暂停手机播放，声音由电脑或显示器耳机播放。";
-                if (state.route=="system") hint=L"正在转发 VB-CABLE 的声音到手机。";
+                if (state.route=="pc") hint=L"当前由电脑播放，手机已暂停。";
+                if (state.route=="system") hint=L"已选手机。音量键只调节当前输出设备。";
+                if (state.volumeLinked && state.route=="phone" && opt.route=="phone")
+                    hint=keysActive==3 ? L"键盘音量键控制手机，电脑保持静音。"
+                                       : L"部分音量键被占用，可用下方滑块调节。";
             }
             if (state.blocked) { dot=Amber; hint=L"手机播放受阻，请检查手机上的音频提示。"; }
         } else if (state.phase=="closing") {
@@ -614,13 +640,12 @@ struct Console {
                 addNote(L"连接中切换功能需要手机端 0.9.0 或更高版本。");
         }
         if ((setup || live) && opt.speaker) {
-            // The actual endpoint can be "pc" while WASAPI reopens the device.
-            // Keep the selector on the requested mode; show actual playback above.
-            string route=opt.route;
+            // A Windows endpoint change updates the selection without sending a route command.
+            string route=setup ? opt.route : state.route=="system" ? "phone" : state.route;
             choices(Route,Routes,routes,route,live && state.blocked?"pc":"phone",
                 [&](const string& key) {
-                    if (key=="system") return (setup||state.cable) && !opt.mic;
-                    return key!="phone" || !live || !state.blocked || opt.route=="phone";
+                    if (key=="system") return setup && !opt.mic;
+                    return key!="phone" || !live || !state.blocked || route=="phone";
                 });
             if (setup) options.route=route;
             place(RouteLabel,Inset,y,84,28);
@@ -629,16 +654,24 @@ struct Console {
             if (setup) {
                 place(Stable,Inset,y,Inner,checkH,!busy);
                 y+=checkH+7;
-                if (route!="system" && !guideVisible)
-                    addNote(L"建议直接在这里选择输出，无需更改 Windows 设置。");
-            } else if (state.native && state.systemVolume>=0) {
+                if (route=="system" && state.cable && !guideVisible)
+                    addNote(L"按 Win + Ctrl + V，选「"+(state.cableName.empty() ?
+                        wstring(state.micCable ? L"CABLE Input" : L"CABLE In 16ch") : state.cableName)+
+                        L"」用手机播放，选耳机切回电脑。");
+                if (route=="phone" && !guideVisible)
+                    addNote(state.cable&&!opt.mic ?
+                        L"连接时切到手机。按 Win + Ctrl + V 可切回耳机。" :
+                        L"兼容模式会临时静音电脑。独立输出需要空闲的 VB-CABLE。");
+            } else if (state.native && state.systemVolume>=0 && state.route!="pc" && route!="pc") {
+                text(VolumeLabel,state.volumeLinked && state.route!="system" ? L"同步音量" : L"手机音量");
                 place(VolumeLabel,Inset,y,84,30);
                 place(Volume,122,y+1,242,28,!busy);
                 place(Value,374,y,46,30);
                 y+=39;
             }
-            if (route=="system" && state.cable)
-                addNote(L"在 Windows 默认输出选 VB-Audio 扬声器或 CABLE In 16 Ch，选显示器则暂停手机播放。");
+            if (live && !state.blocked && !opt.mic && (state.route=="system" || (state.route=="pc" && state.cable)))
+                addNote(state.outputName.empty() ? L"按 Win + Ctrl + V 切换手机和电脑耳机。" :
+                    L"Win + Ctrl + V   ·   "+state.outputName);
         }
         if (setup && opt.mic) {
             place(Aec,Inset,y,Inner,checkH,!busy);
@@ -736,8 +769,17 @@ struct Console {
     void update(bool force=false) {
         if (closing || background() || !host) return;
         View next=host->view();
+        if (state.route!=next.route || state.outputName!=next.outputName ||
+            state.opt.route!=next.opt.route || state.opt.speaker!=next.opt.speaker) {
+            dragging=false;
+            if (GetCapture()==ui[Volume].hwnd) {
+                arranging=true;
+                SendMessageW(ui[Volume].hwnd,WM_CANCELMODE,0,0);
+                arranging=false;
+            }
+            slider=-1;
+        }
         if (state.phase!=next.phase || state.pair!=next.pair) {
-            volumeUntil=0;
             dragging=false;
             slider=-1;
             if (next.phase=="waiting") confirmAfter=GetTickCount64()+420;
@@ -748,21 +790,18 @@ struct Console {
             if (state.opt.mic && !next.opt.mic) options.mic=false;
             if (state.opt.camera && !next.opt.camera) options.camera=false;
         }
-        // The host encodes mirrored frames once for all consumers. Ignore
-        // repeated notifications for the same frame without scanning the JPEG.
-        const bool redraw=subscribed && (next.jpegSeq!=state.jpegSeq ||
-                                         next.jpeg.empty()!=state.jpeg.empty());
         const bool captureChanged=state.capture!=next.capture;
         // Audio heartbeats that only changed a meter don't need a layout pass.
         const bool layout=force || submitted || state.phase!=next.phase || state.pair!=next.pair ||
             state.note!=next.note || state.busy!=next.busy || state.reconnecting!=next.reconnecting ||
             state.videoLabel!=next.videoLabel || state.videoStatus!=next.videoStatus ||
-            state.live!=next.live || state.blocked!=next.blocked ||
+            state.live!=next.live || state.blocked!=next.blocked || state.volumeLinked!=next.volumeLinked ||
             state.muted!=next.muted || state.route!=next.route || state.opt.route!=next.opt.route ||
+            state.outputName!=next.outputName ||
             state.opt.mirror!=next.opt.mirror || state.meterOnly!=next.meterOnly || state.native!=next.native ||
             state.switching!=next.switching || state.canSwitch!=next.canSwitch ||
             !sameChannels(state.opt,next.opt) ||
-            state.obs!=next.obs || state.cable!=next.cable || state.front!=next.front ||
+            state.obs!=next.obs || state.cable!=next.cable || state.cableName!=next.cableName || state.front!=next.front ||
             state.adb!=next.adb || state.micCable!=next.micCable || state.checking!=next.checking || state.issue!=next.issue ||
             state.rear!=next.rear || (state.systemVolume<0)!=(next.systemVolume<0);
         state=std::move(next);
@@ -772,11 +811,6 @@ struct Console {
             if (captureChanged && ui[Capture].visible)
                 text(Capture,state.capture.empty() ? state.videoLabel : state.capture);
             syncLevel();
-        }
-        if (redraw && subscribed) {
-            thumb.decode(state.jpeg);
-            RECT rect=box(Inset,previewY,Inner,previewH);
-            InvalidateRect(window,&rect,FALSE);
         }
     }
     void volumeChanged(UINT code) {
@@ -789,11 +823,9 @@ struct Console {
         }
         if ((code==TB_ENDTRACK || code==TB_THUMBPOSITION) && dragging) {
             dragging=false;
-            volumeUntil=GetTickCount64()+1200;
             host->volume(value);
-            // Phone volume steps may round back to the original value. The host
-            // need not send another event for an unchanged reading.
-            SetTimer(window, 1, 1300, nullptr);
+            // A route switch may have rejected the edit.
+            PostMessageW(window,HOST_CHANGED,0,0);
         }
     }
     void changeChannel(Item id, bool enable) {
@@ -802,6 +834,7 @@ struct Console {
         if (!state.live || !state.canSwitch || state.switching || state.busy || submitted) return;
         const auto pair=state.pair;
         const auto previous=state.opt;
+        const auto output=state.route;
         Settings target=previous;
         if (id==Mic) target.mic=enable;
         if (id==Camera) target.camera=enable;
@@ -811,9 +844,11 @@ struct Console {
         const wchar_t* question=nullptr;
         if (disconnect) question=L"关闭最后一项功能会断开手机连接，确定断开？";
         else if (enable && id==Mic) {
-            question=target.route=="system" && target.speaker ?
-                L"打开手机麦克风并将声音传到这台电脑？\n麦克风将使用 VB-CABLE，声音输出自动切换到「仅手机」。\n首次使用请在手机上授权。" :
-                L"打开手机麦克风并将声音传到这台电脑？\n首次使用请在手机上授权。";
+            question=L"打开手机麦克风并将声音传到这台电脑？\n首次使用请在手机上授权。";
+            if (target.speaker && output=="system")
+                question=L"打开手机麦克风并将声音传到这台电脑？\n为避免 VB-CABLE 冲突，「仅手机」会改用临时静音电脑的兼容模式。\n首次使用请在手机上授权。";
+            if (target.speaker && output=="pc" && state.micCable)
+                question=L"打开手机麦克风并将声音传到这台电脑？\n麦克风将使用 VB-CABLE，声音仍由电脑播放。\n首次使用请在手机上授权。";
         } else if (enable && id==Camera) {
             question=target.lens=="user" ? L"打开手机前置摄像头并将画面传到这台电脑？\n首次使用请在手机上授权。" :
                                            L"打开手机后置摄像头并将画面传到这台电脑？\n首次使用请在手机上授权。";
@@ -827,6 +862,7 @@ struct Console {
         if (current.phase=="active" && current.live && current.canSwitch &&
             !current.busy && !current.switching && !current.reconnecting &&
             current.pair==pair && sameChannels(current.opt,previous) &&
+            (id!=Mic || !enable || !target.speaker || current.route==output) &&
             current.opt.route==previous.route && current.opt.lens==previous.lens) {
             if (disconnect) host->stop();
             else host->channels(target);
@@ -836,14 +872,16 @@ struct Console {
     void command(Item id,UINT code) {
         if (closing || background() || arranging || !host || !ui[id].visible || !ui[id].enabled) return;
         if (id==Route || id==Lens || id==Quality) {
+            // choices() defers external changes while the drop-down is open.
+            if (id==Route && code==CBN_CLOSEUP) PostMessageW(window,RefreshRoute,0,0);
             if (code!=CBN_SELCHANGE) return;
             size_t i=size_t(send(id,CB_GETCURSEL));
             if (id==Route && i<routes.size()) {
-                options.route=routes[i];
                 if (state.live) {
-                    state.opt.route=options.route;
-                    host->route(options.route);
+                    host->route(routes[i]);
+                    return;
                 }
+                setupRoute=routes[i];
             } else if (id==Lens && i<2) options.lens=i==0 ? "environment" : "user";
             else if (id==Quality && i<formats.size()) options.quality=formats[i];
             arrange();
@@ -860,7 +898,6 @@ struct Console {
         case Speaker: options.speaker=checked; break;
         case Mic:
             options.mic=checked;
-            if (checked && options.route=="system") options.route="phone";
             break;
         case Camera:
             options.camera=checked;
@@ -951,6 +988,7 @@ struct Console {
     void close() {
         if (closing) return;
         closing=true;
+        syncKeys(false);
         removeTray();
         if (!host) { DestroyWindow(window); return; }
         if (!background()) {
@@ -969,6 +1007,7 @@ struct Console {
         switch (msg) {
         case WM_CLOSE: hide(); return 0;
         case RestoreMessage: restore(); return 0;
+        case RefreshRoute: arrange(); return 0;
         case ExitMessage: close(); return 0;
         case TrayMessage:
             if (tray && hidden && !closing && host) {
@@ -987,15 +1026,35 @@ struct Console {
                 if (IsWindow(window)) DestroyWindow(window);
             }
             return 0;
-        case WM_DESTROY: removeTray(); PostQuitMessage(0); return 0;
+        case WM_DESTROY: syncKeys(false); removeTray(); PostQuitMessage(0); return 0;
         case HOST_EXIT: DestroyWindow(window); return 0;
+        case HOST_PREVIEW: {
+            if (closing || !host) return 0;
+            auto frame=host->takePreview();
+            if (frame && subscribed && !background() && previewY) {
+                thumb.decode(*frame);
+                RECT rect=box(Inset,previewY,Inner,previewH);
+                InvalidateRect(window,&rect,FALSE);
+            }
+            return 0;
+        }
         case HOST_CHANGED: {
-            if (background() || closing) return 0;
-            MSG extra{};
-            while (PeekMessageW(&extra,window,HOST_CHANGED,HOST_CHANGED,PM_REMOVE)) {}
+            if (closing || !host) return 0;
+            host->beginUpdate();
+            syncKeys(host->volumeKeys());
             update();
             return 0;
         }
+        case WM_HOTKEY:
+            if (keysWanted && host && !closing && w==HIWORD(l)) host->volumeKey(UINT(w));
+            return 0;
+        case WM_APPCOMMAND:
+            // Some media controls target the foreground window directly.
+            if (const UINT key=volumeButton(l); key && keysWanted && host && !closing && host->volumeKeys()) {
+                host->volumeKey(key);
+                return TRUE;
+            }
+            break;
         case HOST_SPECS:
             if (host && !closing) {
                 if (background()) pendingSpecs=true;
@@ -1026,13 +1085,6 @@ struct Console {
         case WM_COMMAND:
             if (LOWORD(w)>=100 && LOWORD(w)<100+Count && HWND(l)==ui[LOWORD(w)-100].hwnd) {
                 command(Item(LOWORD(w)-100),HIWORD(w));
-                return 0;
-            }
-            break;
-        case WM_TIMER:
-            if (w==1) {
-                KillTimer(window,w);
-                if (!closing && !background()) syncLevel();
                 return 0;
             }
             break;

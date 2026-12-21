@@ -25,7 +25,20 @@ public final class BridgeService extends Service {
     private boolean probe;
     private String channels;
     private String resume = "";
+    private final PlaybackLevel playback = new PlaybackLevel();
     private final CountDownLatch cancel = new CountDownLatch(1);
+
+    // Replace this object for every pairing and every new connection. Only the UI edits keep.
+    static final class Screen {
+        final long pairingUntil;
+        boolean keep;
+        Screen(long pairingUntil) { this.pairingUntil = pairingUntil; }
+    }
+    private volatile Screen screen;
+    static Screen screen() {
+        BridgeService service = current;
+        return service != null && !service.stopped ? service.screen : null;
+    }
 
     static boolean active() { return current != null; }
     static void show(String head, String text) {
@@ -115,6 +128,7 @@ public final class BridgeService extends Service {
                 } catch (IOException e) {
                     if (resume.isEmpty()) { done = "请检查 USB 数据线和电脑控制台。"; break; }
                 } finally {
+                    screen = null;
                     link = null;
                 }
                 if (stopped) break;
@@ -150,6 +164,7 @@ public final class BridgeService extends Service {
         if (!ws.text(hello.toString())) throw new IOException();
         JSONObject msg = new JSONObject(ws.read());
         if ("wait".equals(msg.optString("type"))) {
+            screen = new Screen(elapsedRealtime() + 60_000);
             update("配对码 " + msg.getString("pair"),probe ? "仅测试配对，不启用音视频。" :
                 channels + "\n请在电脑核对配对码并同意连接。");
             msg = new JSONObject(ws.read());
@@ -163,6 +178,7 @@ public final class BridgeService extends Service {
         cfg.put("meterOnly",msg.optBoolean("meterOnly"));
         cfg.put("muted",msg.optBoolean("muted",cfg.optBoolean("muted")));
         notice = cfg.optBoolean("denied") ? "未授权的通道已跳过，请在系统设置中允许后再开启。" : "";
+        screen = probe ? null : new Screen(0);
         update(probe ? "配对测试通过" : "已连接",probe ? "未启用音视频。" : channels + "\n可息屏播放，电脑断开后自动停止。");
         ScheduledExecutorService tick = Executors.newSingleThreadScheduledExecutor();
         try (MediaSet media = new MediaSet(cfg,ws)) {
@@ -197,6 +213,7 @@ public final class BridgeService extends Service {
         private final LocalSocket ws;
         private JSONObject pending;
         private AudioBridge player, recorder;
+        private int volumeAck;
         private CameraSender video;
         private boolean closed;
         private long deadline;
@@ -215,12 +232,13 @@ public final class BridgeService extends Service {
             if (player!=null && !play) { ws.binary=null; player.close(); player=null; }
             if (recorder!=null && !mic) { recorder.close(); recorder=null; ws.discard(4); }
             if (play && player==null) {
-                player=new AudioBridge(BridgeService.this, ws, next, s -> notice=s, true);
+                volumeAck=0;
+                player=new AudioBridge(BridgeService.this, ws, next, s -> notice=s, playback);
                 ws.binary=player::receive;
                 player.start();
             }
             if (mic && recorder==null) {
-                recorder=new AudioBridge(BridgeService.this, ws, next, s -> notice=s, false);
+                recorder=new AudioBridge(BridgeService.this, ws, next, s -> notice=s, null);
                 recorder.start();
             }
             if (cam && video==null) {
@@ -279,7 +297,10 @@ public final class BridgeService extends Service {
             try {
                 if(pending!=null && elapsedRealtime()>=deadline){finishSwitch();return;}
                 JSONObject report = new JSONObject().put("live",true).put("blocked",false).put("notice",notice);
-                if (player!=null) player.stats(report);
+                if (player!=null) {
+                    player.stats(report);
+                    report.put("volumeAck",volumeAck);
+                }
                 if (recorder!=null) recorder.stats(report);
                 if (video!=null) report.put("capture",video.description());
                 if (probe) report.put("capture","pair-only-ack");
@@ -293,7 +314,16 @@ public final class BridgeService extends Service {
             if("control".equals(type)){
                 String name=e.optString("name");
                 if(recorder!=null&&"mute".equals(name))recorder.mute(e.getBoolean("value"));
-                if(player!=null&&"systemVolume".equals(name))player.systemVolume(e.getInt("value"));
+                if(player!=null&&"systemVolume".equals(name)) {
+                    if (!(e.opt("value") instanceof Integer)
+                            || (e.has("volumeId") && (!(e.opt("volumeId") instanceof Integer) || e.getInt("volumeId")<=0))
+                            || (e.has("speakerMuted") && !(e.opt("speakerMuted") instanceof Boolean))) return;
+                    int value=e.getInt("value");
+                    if(value<0 || value>100) return;
+                    player.systemVolume(value,e.optBoolean("speakerMuted",false));
+                    volumeAck=e.optInt("volumeId",0);
+                    report();
+                }
             }
         }
         @Override public synchronized void close() {

@@ -17,10 +17,10 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $win = (Resolve-Path -LiteralPath $WindowsDir).Path
 $dest = [IO.Path]::GetFullPath($OutDir, $PWD.Path)
-$version = '0.11.0'
-$androidVersion = '0.9.0'
+$version = '0.14.1'
+$androidVersion = '0.11.0'
 # Public file digest of the approved v2/v3-signed companion, never a signing secret.
-$approved = '93b97eb710a5e230590f60d12d975a44b4f4118008257354499a86a27bb75d4b'
+$approved = '2190264ee13cf5ae194444b6cbc8bae2d9dd14af62a9c03d997e848373a74e2b'
 $zipName = if ($DesktopOnly) { 'TriLink-CI-Windows-x64.zip' } else { "TriLink-v$version-beta.1-Windows-x64.zip" }
 $apkName = "TriLink-Android-v$androidVersion.apk"
 $names = @($zipName)

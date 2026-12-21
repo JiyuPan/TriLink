@@ -18,8 +18,9 @@ let pair = "", setupChannels=null, channelBusy=false;
 let setupMirror=false, mirrorBusy=false;
 let checking=false, cableRequested=false, driversReady=false;
 const channelNames=["camera","mic","speaker"];
-const followHint="在 Windows 默认输出选 VB-Audio 扬声器或 CABLE In 16 Ch，选显示器则暂停手机播放。";
-let syncDimAt=0, preferredDim=false, syncSystemAt=0, routeBusy=false;
+let syncDimAt=0, preferredDim=false, routeBusy=false, setupRoute="";
+const volume=$("systemVolume");
+let volumeEdit=null, volumeWrite=null, nextVolume=null, volumeRoute="";
 let first=true, pending=false, phaseNow="idle", muted=false, ending=false;
 const inputs={camera:"useCamera",mic:"useMic",speaker:"useSpeaker",eco:"eco",stable:"stable",aec:"aec"};
 function settings() {
@@ -32,7 +33,7 @@ function settings() {
 const storeKey = "trilink.prefs.v3";
 function save() {
   const prefs=settings();
-  delete prefs.route; // Each fresh console starts in phone-only mode.
+  delete prefs.route; // Re-evaluate Windows outputs when opening a fresh console.
   delete prefs.mirror;
   try { localStorage.setItem(storeKey,JSON.stringify(prefs)); } catch {}
 }
@@ -49,25 +50,34 @@ try {
 } catch{}
 function outputControls(data, p, idle, live) {
   const info=data.info, route=$("route");
+  const name=data.drivers.cableName || (data.drivers.micCable===false ? "CABLE In 16ch" : "CABLE Input");
+  const followHint="按 Win + Ctrl + V，选「"+name+"」用手机播放，选耳机切回电脑。";
   const canFollow=data.drivers.cable && !p.mic;
-  $("systemRoute").disabled=!canFollow;
+  $("systemRoute").hidden=live;
+  $("systemRoute").disabled=live || !canFollow;
   $("phoneRoute").disabled=live && info.blocked;
   $("routeRow").hidden=$("routeNote").hidden=!p.speaker || (!idle && !live);
   route.disabled=routeBusy || pending || data.busy || channelBusy || !!data.switching;
   if (idle) {
-    if (!canFollow && route.value==="system") route.value="phone";
+    const preferred=setupRoute || "system";
+    const selected=preferred==="system" && !canFollow ? "phone" : preferred;
+    if (route.value!==selected) route.value=selected;
     $("routeNote").textContent=route.value==="system" ? followHint :
-      "建议直接在这里选择输出，无需更改 Windows 设置。";
+      route.value!=="phone" ? "连接后仍可在这里切换声音输出。" :
+      canFollow && p.native!==false ? "连接时切到手机。按 Win + Ctrl + V 可切回耳机。" :
+        "使用兼容模式，手机播放时临时静音电脑默认输出。";
   } else if (live) {
-    // A device restart can temporarily report pc while the selected mode stays unchanged.
-    const requested=info.requestedRoute || info.route;
-    if (!routeBusy && route.value!==requested) route.value=requested;
-    $("routeNote").textContent=info.routeError || (requested==="system" ? followHint : ({
-      phone:"电脑默认输出已临时静音，手机接收其他应用的播放混音。",
-      pc:"电脑使用原播放设备，已暂停向手机送音。",
-      both:"电脑与手机同时播放。",
-      system:followHint
-    })[info.route]) || "";
+    // Display the actual Windows selection. Keep the next connection's settings separate.
+    const selected=info.route==="system" ? "phone" : info.route;
+    if (!routeBusy && route.value!==selected) route.value=selected;
+    const endpoint=info.outputName ? "Win + Ctrl + V   ·   "+info.outputName : followHint;
+    $("routeNote").textContent=info.routeError || ({
+      phone:info.volumeLinked ? "键盘音量键可调手机音量，电脑耳机保持静音。" :
+        "电脑默认输出已临时静音，手机接收其他应用的播放混音。",
+      pc:canFollow ? endpoint : "电脑使用当前播放设备，已暂停向手机送音。",
+      both:info.volumeLinked ? "电脑与手机音量同步，可用键盘音量键调节。" : "电脑与手机同时播放。",
+      system:endpoint
+    })[info.route] || "";
   }
 }
 const usbHelp={
@@ -101,6 +111,14 @@ function setupHelp(data,p,idle) {
   $("setupHelp").hidden=["usbHelp","adbHelp","apkHelp","cableHelp","obsHelp"].every(id=>$(id).hidden);
   $("recheck").disabled=!!(pending || checking || data.busy);
   $("recheck").textContent=checking || data.busy ? "请稍候…" : "重新检测";
+}
+function showVolume(data) {
+  if(!data || $("systemRow").hidden) return;
+  // A drag back to its starting value may end without a change event.
+  if(volumeEdit?.released) volumeEdit=null;
+  if([volumeEdit,volumeWrite,nextVolume].some(edit=>edit?.pair===data.pair)) return;
+  volume.value=data.info.systemVolume;
+  $("systemVal").textContent=(data.info.speakerMuted?"已静音 · ":"")+volume.value+"%";
 }
 function controls(data) {
   const idle=data.phase==="idle" && !data.reconnecting, live=data.phase==="active" && data.info.live;
@@ -138,10 +156,22 @@ function controls(data) {
   $("codec").hidden=!!native;
   $("dimRow").hidden=!!native||(!live&&!idle);
   outputControls(data,p,idle,live);
-  $("systemRow").hidden=!native||!live||!p.speaker||!Number.isInteger(data.info.systemVolume)||data.info.systemVolume<0;
-  if(!$("systemRow").hidden && Date.now()>syncSystemAt && !$("systemVolume").matches(":active")){
-    $("systemVolume").value=data.info.systemVolume;
-    $("systemVal").textContent=data.info.systemVolume+"%";
+  const level=data.info.systemVolume;
+  $("systemRow").hidden=!native || !live || !p.speaker || data.info.route==="pc" ||
+    !Number.isInteger(level) || level<0 || level>100;
+  volume.disabled=$("systemRow").hidden || switching || routeBusy;
+  // A pending drag or repeat must never carry a phone level over to headphones.
+  const output=data.info.route+"\n"+(data.info.outputName || "");
+  if(volume.disabled || pair!==data.pair || volumeRoute!==output) {
+    if(volumeEdit) volumeEdit.pair="";
+    if(volumeWrite) volumeWrite.pair="";
+    nextVolume=null;
+  }
+  volumeRoute=output;
+  if(!$("systemRow").hidden) {
+    $("volumeLabel").textContent=!data.info.volumeLinked ? "手机媒体音量" :
+      data.info.route==="system" ? "手机音量" : "同步音量";
+    showVolume(data);
   }
   $("dimLabel").textContent=idle?"连接后手机使用暗色省电界面":"手机使用暗色省电界面";
   if(idle) $("dim").checked=preferredDim;
@@ -149,7 +179,7 @@ function controls(data) {
   $("aecRow").hidden=!idle||!p.mic;
   $("stableRow").hidden=!idle||!p.speaker;
   $("mute").hidden=!live||!p.mic;
-  $("mute").disabled=$("systemVolume").disabled=switching;
+  $("mute").disabled=switching;
   muted=!!data.info.muted;
   $("mute").textContent=muted?"打开麦克风":"静音麦克风";
   $("repair").hidden=!data.repair||!idle;
@@ -164,6 +194,7 @@ function controls(data) {
     const el=$(name);
     el.textContent=data.info[name]||(p[name]?hints[name]:"已关闭");
     if(name==="speaker" && live && p.speaker && data.info.route==="phone") el.textContent="应用播放混音 → 手机 · 48 kHz 双声道";
+    if(name==="speaker" && live && p.speaker && data.info.route==="system") el.textContent="VB-Audio → 手机 · 48 kHz 双声道";
     if(name==="speaker" && live && p.speaker && data.info.route==="pc") el.textContent="仅电脑 · 已暂停手机播放";
     if(name==="mic" && live && p.mic && data.info.meterOnly) {
       el.textContent="仅传音量电平 · "+data.info.mic;
@@ -197,12 +228,13 @@ async function changeChannel(name) {
   field.checked=!!data.opt[name];
   if (ending || field.disabled || channelBusy || data.switching || !data.canSwitch ||
       !data.info.live || !pair || enable===field.checked) return;
-  const switchOutput=data.opt.speaker && data.info.requestedRoute==="system";
+  const micHint=!data.opt.speaker ? "" : data.info.route==="system" ?
+    "为避免 VB-CABLE 冲突，「仅手机」会改用临时静音电脑的兼容模式。\n" :
+    data.info.route==="pc" && data.drivers.micCable ? "麦克风将使用 VB-CABLE，声音仍由电脑播放。\n" : "";
   const target={...data.opt,[name]:enable};
   const disconnect=!channelNames.some(k=>target[k]);
   if (disconnect && !confirm("关闭最后一项功能会断开手机连接，确定断开？")) return;
-  if (enable && name==="mic" && !confirm("打开手机麦克风并将声音传到这台电脑？\n"+
-      (switchOutput?"麦克风将使用 VB-CABLE，声音输出自动切换到「仅手机」。\n":"")+
+  if (enable && name==="mic" && !confirm("打开手机麦克风并将声音传到这台电脑？\n"+micHint+
       "首次使用请在手机上授权。")) return;
   if (enable && name==="camera" && !confirm("打开手机摄像头并将画面传到这台电脑？\n首次使用请在手机上授权。")) return;
   if (document.hidden || ending || pair!==data.pair) return;
@@ -477,16 +509,40 @@ $("dim").onchange=()=>{
   if(phaseNow==="active") send("control",{name:"dim",value:preferredDim}).catch(failed);
 };
 $("mute").onclick=()=>send("control",{name:"mute",value:!muted}).catch(failed);
-$("systemVolume").oninput=()=>{
-  syncSystemAt=Date.now()+1500;
-  $("systemVal").textContent=$("systemVolume").value+"%";
+// Bind each gesture to the current phone. Keyboard changes start at input.
+volume.onpointerdown=()=>{volumeEdit={pair};};
+volume.onpointerup=()=>{if(volumeEdit) volumeEdit.released=true;};
+volume.onpointercancel=volume.onblur=()=>{volumeEdit=null;showVolume(lastData);};
+volume.oninput=()=>{
+  if(!volumeEdit || volumeEdit.released) volumeEdit={pair};
+  if(volumeEdit.pair!==pair || volume.disabled) return;
+  volumeEdit.value=Number(volume.value);
+  $("systemVal").textContent=volume.value+"%";
 };
-$("systemVolume").onchange=()=>{
-  send("control",{name:"systemVolume",value:Number($("systemVolume").value)}).catch(failed);
+function canSetVolume(edit) {
+  return edit?.pair && edit.pair===pair && Number.isInteger(edit.value) && edit.value>=0 && edit.value<=100 &&
+    !volume.disabled && !$("systemRow").hidden && !ending && !failures && !document.hidden && !routeBusy && !channelBusy;
+}
+volume.onchange=async ()=>{
+  const edit=volumeEdit;
+  volumeEdit=null;
+  if(!canSetVolume(edit)) {showVolume(lastData);return;}
+  // Only one write in flight. Intermediate keyboard repeats can be coalesced.
+  nextVolume=edit;
+  if(volumeWrite) return;
+  try {
+    while(canSetVolume(nextVolume)) {
+      volumeWrite=nextVolume;
+      nextVolume=null;
+      await send("control",{name:"systemVolume",value:volumeWrite.value});
+    }
+  } catch { failed(); }
+  finally { volumeWrite=nextVolume=null; refresh(); }
 };
 $("route").onchange=async ()=>{
   if (!lastData || routeBusy) return;
   if (phaseNow==="idle") {
+    setupRoute=$("route").value;
     controls(lastData);
     return;
   }

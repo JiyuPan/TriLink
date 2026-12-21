@@ -1,4 +1,4 @@
-TriLink 0.11.0 Beta 1  |  Windows x64  |  Android 0.9.0
+TriLink 0.14.1 Beta 1  |  Windows x64  |  Android 0.11.0
 English instructions follow the Chinese section.
 
 首次连接
@@ -11,8 +11,11 @@ English instructions follow the Chinese section.
    点「连接手机」，核对两端的配对码和功能后同意。权限由你在手机上确认。
 
 日常使用
-• 只用手机播放，系统输出保留在耳机或显示器，TriLink 内选「仅手机」。
-  手机端未就绪或设备不支持独播时，检查电脑提示，避免意外外放。
+• 装有 VB-CABLE 时默认「跟随 Windows」。连接前选平时的耳机或显示器。
+  连接后按 Win + Ctrl + V 或打开系统声音设置，选 CABLE Input 听手机，选耳机听电脑。
+  两个输出各自保留音量。游戏和播放器请设为跟随系统默认输出。
+• 未安装虚拟声卡时选「仅手机」，程序可能临时静音电脑。请留意设备切换提示。
+  手机允许息屏播放，也可勾选「本次连接保持亮屏」让前台界面保持亮屏。
 • 三路同时用时，会议软件的输入选择 CABLE Output，摄像头选 OBS Virtual Camera。
   不要把播放器输出指定到 VB-CABLE。只听声音或预览画面无需安装这两个驱动。
 • 「水平镜像」影响预览和会议画面。高负载时关闭预览，停用闲置通道。
@@ -30,8 +33,9 @@ Quick start
    your own computer. Choose 连接手机 (Connect), compare both codes and channels,
    then choose 同意连接 (Accept). Grant permissions on the phone as needed.
 4. 电脑声音 sends PC audio to the phone. 麦克风 and 摄像头 enable phone input.
-   Select 仅手机 for phone playback only. Keep your regular speakers or headphones
-   as the Windows default. Listen locally first if an endpoint fallback is reported.
+   With VB-CABLE, use 跟随 Windows and Win + Ctrl + V to select CABLE Input for
+   the phone or your local output for headphones. Each retains its own volume.
+   Without VB-CABLE, choose 仅手机 for phone playback. This may mute local audio.
 5. For conferencing, install VB-CABLE and OBS Virtual Camera as needed, then select
    CABLE Output and OBS Virtual Camera in the receiving app. Avoid playing audio
    into VB-CABLE while using it as a microphone. 水平镜像 also flips meeting output.

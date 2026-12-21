@@ -5,16 +5,16 @@
 Compare the SHA-256 values of the ZIP and the standalone APK with the publisher’s SHA256SUMS.txt. Use a trusted channel for the expected values. In PowerShell, run this in the download directory.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath ./TriLink-v0.11.0-beta.1-Windows-x64.zip
-Get-FileHash -Algorithm SHA256 -LiteralPath ./TriLink-Android-v0.9.0.apk
+Get-FileHash -Algorithm SHA256 -LiteralPath ./TriLink-v0.14.1-beta.1-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath ./TriLink-Android-v0.11.0.apk
 ```
 
-The current Android 0.9.0 public signing certificate SHA-256 fingerprint is
+The current Android 0.11.0 public signing certificate SHA-256 fingerprint is
 `55cf1bd8db0716d941c2cae57d46a70ed0395ef6d2e50e3df554bd23567345c3`.
 Check the APK using [apksigner](https://developer.android.com/tools/apksigner) from an installed Android SDK.
 
 ```powershell
-apksigner verify --verbose --print-certs ./TriLink-Android-v0.9.0.apk
+apksigner verify --verbose --print-certs ./TriLink-Android-v0.11.0.apk
 ```
 
 The Windows executable does not have a publisher signature. If the origin of a download is uncertain, stop and verify the source before running it.
@@ -22,7 +22,7 @@ The Windows executable does not have a publisher signature. If the origin of a d
 ## Maintainer checklist
 
 1. Start from a clean checkout of the intended revision. Follow [Build](BUILD.md) including all tests. Check the Windows resource version and UI, Android manifest, package script, quick start and changelog together.
-2. For the current release, supply the original signed 0.9.0 APK through a local path. No production signing key is needed to assemble this release. Verify the signer and SHA-256 before packaging. Store keys and recoverable backups outside the checkout and CI. See [Android signing guidance](https://developer.android.com/studio/publish/app-signing).
+2. For the current release, supply the original signed 0.11.0 APK through a local path. No production signing key is needed to assemble this release. Verify the signer and SHA-256 before packaging. Store keys and recoverable backups outside the checkout and CI. See [Android signing guidance](https://developer.android.com/studio/publish/app-signing).
 3. Run the command below with an empty destination. The script checks the approved APK digest and compares every non-signature payload entry with the new unsigned build. It writes a portable ZIP, a standalone APK and SHA256SUMS.txt. Review the ZIP entries and verify both hashes.
 
 ```powershell
@@ -37,4 +37,4 @@ Default input directories are `build/windows` and `build/android`. The default d
 
 ## Beta release notes
 
-TriLink 0.11.0 Beta 1 includes optional USB audio playback, microphone routing, camera sharing and a local browser fallback. The Windows ZIP includes the signed Android 0.9.0 app. Download the standalone APK only if you need it separately. The UI is in Simplified Chinese. USB debugging and ADB are required. Virtual audio and camera drivers are optional. See [testing limits](TESTING.md) and [security notes](../SECURITY.md).
+Windows 0.14.1 and Android 0.11.0 include Windows output switching with VB-CABLE, more precise volume control, silence suppression and lower preview overhead. The portable Windows ZIP includes the signed companion. Users should update both ends. The interface is in Simplified Chinese. USB debugging and ADB are required. Virtual audio and camera drivers are optional. See [testing limits](TESTING.md) and [security notes](../SECURITY.md).

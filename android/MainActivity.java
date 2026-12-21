@@ -8,6 +8,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
@@ -18,6 +19,9 @@ import java.util.ArrayList;
 public class MainActivity extends Activity {
     private TextView state, detail;
     private Button stop;
+    private CheckBox keepScreen;
+    private BridgeService.Screen displayedScreen;
+    private final Runnable releaseScreen = () -> state.setKeepScreenOn(false);
     private JSONObject request;
     private boolean asking, asked, resumed;
     private final Runnable redraw = () -> render();
@@ -49,6 +53,21 @@ public class MainActivity extends Activity {
         state.setTypeface(Typeface.DEFAULT_BOLD);
         state.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         detail = label(panel,"",16,0xffb0c6cf,12);
+        keepScreen = new CheckBox(this);
+        keepScreen.setText("本次连接保持亮屏");
+        keepScreen.setTextSize(16);
+        keepScreen.setTextColor(0xffe0f0f3);
+        keepScreen.setButtonTintList(android.content.res.ColorStateList.valueOf(0xff65e4c7));
+        keepScreen.setVisibility(View.GONE);
+        keepScreen.setSaveEnabled(false);
+        keepScreen.setOnClickListener(v -> {
+            if (displayedScreen != null && displayedScreen == BridgeService.screen())
+                displayedScreen.keep = keepScreen.isChecked();
+            updateScreen();
+        });
+        LinearLayout.LayoutParams keepParams = new LinearLayout.LayoutParams(-1,-2);
+        keepParams.topMargin = dp(16);
+        panel.addView(keepScreen,keepParams);
         stop = new Button(this);
         stop.setText("断开连接");
         stop.setTextSize(16);
@@ -97,8 +116,27 @@ public class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         resumed = false;
+        updateScreen();
         if (BridgeService.listener == redraw) BridgeService.listener = null;
         super.onPause();
+    }
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (resumed) {
+            if (focused) BridgeService.listener = redraw;
+            updateScreen();
+        }
+    }
+    private void updateScreen() {
+        state.removeCallbacks(releaseScreen);
+        displayedScreen = resumed ? BridgeService.screen() : null;
+        boolean connected = displayedScreen != null && displayedScreen.pairingUntil == 0;
+        keepScreen.setVisibility(connected ? View.VISIBLE : View.GONE);
+        keepScreen.setChecked(connected && displayedScreen.keep);
+        long remaining = displayedScreen == null ? 0 : displayedScreen.pairingUntil - SystemClock.elapsedRealtime();
+        boolean foreground = resumed && hasWindowFocus() && !asking;
+        state.setKeepScreenOn(foreground && (remaining > 0 || keepScreen.isChecked()));
+        if (foreground && remaining > 0) state.postDelayed(releaseScreen, remaining);
     }
     private boolean needs(String name) {
         return checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED;
@@ -167,5 +205,6 @@ public class MainActivity extends Activity {
         state.setText(asking ? "等待系统授权" : BridgeService.title);
         detail.setText(asking ? "仅为电脑所选通道申请权限。允许后由电脑确认连接。" : BridgeService.detail);
         stop.setVisibility(BridgeService.active() ? View.VISIBLE : View.GONE);
+        updateScreen();
     }
 }

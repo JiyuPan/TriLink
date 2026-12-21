@@ -4,7 +4,7 @@
 
 Use an Android phone as a Windows speaker, microphone or camera over a USB data cable. Select one channel or combine all three. The desktop controller is native Win32 C++20. The Android companion uses Java and Android platform APIs. A local web console is available on demand.
 
-**Beta 1** pairs Windows 0.11.0 with Android 0.9.0. The app interface is in Simplified Chinese. For a ready-to-run build, look for `TriLink-v0.11.0-beta.1-Windows-x64.zip` in Releases once published. GitHub’s source download only contains development files.
+**[Download TriLink 0.14.1 Beta 1](https://github.com/JiyuPan/TriLink/releases/tag/v0.14.1-beta.1)** · Choose `TriLink-v0.14.1-beta.1-Windows-x64.zip` for the portable Windows app and signed Android 0.11.0 companion. Update both ends together. The interface is in Simplified Chinese. The Windows executable is unsigned.
 
 ## What you need
 
@@ -26,8 +26,9 @@ Use **网页版** (Web) for the optional console or phone-browser fallback. The 
 
 ## Everyday controls
 
-- Keep the Windows default output on your normal speakers or headphones. Select **仅手机** (Phone only), **电脑与手机** (Both) or **仅电脑** (PC only) inside TriLink. Some older Windows systems fall back to playing on both devices.
-- **跟随 Windows** uses virtual playback devices. Enabling the microphone while following Windows switches to phone-only routing. Avoid directing other players into the virtual microphone cable.
+- With VB-CABLE available, **跟随 Windows** (Follow Windows) is the default for playback. Start with your headphones selected. Once connected, press **Win + Ctrl + V** or open Sound settings. Select **CABLE Input** for the phone or your headphones for local sound. TriLink follows the default output, with separate volume levels. Set games and players to use the system default.
+- Without VB-CABLE, select **仅手机** (Phone only). This may temporarily mute local output. You can also choose **电脑与手机** (Both) or **仅电脑** (PC only). Enabling the microphone reserves the cable and switches Follow Windows to Phone only. Avoid sending player audio into the virtual microphone.
+- Screen-off playback is supported. Select **本次连接保持亮屏** on the phone to keep the screen awake while TriLink is visible for this session.
 - **水平镜像** flips both preview and virtual camera output. The desktop preview targets 12 fps. The browser offers 30 or 12 fps. Close unnecessary previews during games or computation.
 - **×** hides the window in the system tray. **断开连接** disconnects and **退出** exits. The app attempts to restore temporary routing and mute changes. After a forced shutdown, check the Windows output manually.
 

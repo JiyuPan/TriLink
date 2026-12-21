@@ -32,6 +32,7 @@
 #include <optional>
 #include <cmath>
 #include <utility>
+#include <string_view>
 #pragma comment(lib,"WindowsApp.lib")
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"Crypt32.lib")
@@ -49,7 +50,7 @@ using Str=std::string;
 using Bytes=std::vector<uint8_t>;
 constexpr int port=18765;
 const Str address="127.0.0.1:18765", origin="http://"+address;
-constexpr char version[]="0.11.0";
+constexpr char version[]="0.14.1";
 using Lock=std::lock_guard<std::mutex>;
 struct Error { wstring text; Str issue; };
 struct Interrupt {};
@@ -75,6 +76,55 @@ bool flag(const Obj& o,const wchar_t* k,bool fallback=false){return o.GetNamedBo
 int number(const Obj& o,const wchar_t* k,int def=0,int hi=INT_MAX){
     double n=o.GetNamedNumber(k,-1);return n>=0&&n<=hi&&floor(n)==n?int(n):def;
 }
+// Accessed under the session lock. A phone heartbeat may already be in flight
+// when a newer keyboard or slider request is submitted.
+struct PlaybackVolume {
+    bool precise=false,waiting=false,refused=false;
+    int serial=0,pending=0;
+    uint64_t deadline=0;
+    void reset(View& view){
+        view.systemVolume=-1;view.speakerMuted=view.volumeLinked=precise=false;
+        pending=0;waiting=refused=false;
+    }
+    bool report(View& view,const Obj& message,uint64_t tick){
+        int n=number(message,L"systemVolume",-1,100);
+        if(n<0)return false;
+        int ack=number(message,L"volumeAck",-1);
+        bool supported=ack>=0&&message.HasKey(L"speakerMuted")&&
+            message.GetNamedValue(L"speakerMuted").ValueType()==JsonValueType::Boolean;
+        if(precise&&!supported)return false;
+        if(pending&&ack!=pending&&tick<deadline)return false;
+        bool mute=supported&&flag(message,L"speakerMuted");
+        if(waiting){
+            if(!pending)return false;
+            refused=ack!=pending||(!mute&&(view.speakerMuted||n>view.systemVolume));
+            if(refused){pending=0;return false;}
+            waiting=false;
+        }
+        pending=0;
+        if(supported==precise&&n==view.systemVolume&&mute==view.speakerMuted)return false;
+        precise=supported;view.systemVolume=n;view.speakerMuted=mute;
+        return true;
+    }
+    int submit(View& view,int n,bool mute,uint64_t tick,bool opening=false){
+        waiting=precise&&(waiting||opening||mute||view.speakerMuted);
+        refused=false;
+        view.systemVolume=n;view.speakerMuted=mute;
+        if(!precise)return 0;
+        serial=serial==INT_MAX?1:serial+1;
+        deadline=tick+3000;
+        return pending=serial;
+    }
+    static bool keys(const View& s){
+        return s.phase=="active"&&s.native&&s.live&&s.volumeLinked&&s.opt.speaker&&
+               !s.blocked&&s.opt.route=="phone"&&s.route=="phone"&&s.systemVolume>=0;
+    }
+    static bool key(UINT code,int& n,bool& mute){
+        if(code==VK_VOLUME_MUTE){mute=!mute;return true;}
+        if(code!=VK_VOLUME_UP&&code!=VK_VOLUME_DOWN)return false;
+        n=clamp(n+(code==VK_VOLUME_UP?2:-2),0,100);mute=false;return true;
+    }
+};
 Str b64(const uint8_t* bytes,size_t n,bool url=false){
     DWORD len=0,flags=CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF;
     if(!n||n>8*1024*1024)return {};
@@ -374,6 +424,7 @@ struct Wire {
     SOCKET s;
     mutex sending;
     atomic<bool> closed{false};
+    atomic<bool> holdSpeaker{false};
     atomic<unsigned> generation{0};
     array<uint8_t,8192> in{};
     size_t pos=0,end=0;
@@ -441,13 +492,14 @@ struct Wire {
         if(size)interrupt();
         return !size;
     }
-    bool sendFrame(int kind,const Str& data){
+    bool sendFrame(int kind,string_view data){
         if(data.size()>2*1024*1024||(kind>=8&&data.size()>125))return false;
         Str bytes;bytes.reserve(data.size()+10);bytes+=char(128|kind);
         if(data.size()<126)bytes+=char(data.size());
         else if(data.size()<=65535){bytes+=char(126);bytes+=char(data.size()>>8);bytes+=char(data.size());}
         else{bytes+=char(127);for(int i=56;i>=0;i-=8)bytes+=char(uint64_t(data.size())>>i);}
-        bytes+=data;return write(bytes.data(),bytes.size());
+        if(!data.empty())bytes.append(data.data(),data.size());
+        return write(bytes.data(),bytes.size());
     }
     bool sendJson(const Obj& obj){return sendFrame(1,json(obj));}
     void finish(int code,const Str& reason){
@@ -559,8 +611,24 @@ int level(const uint8_t* p,size_t n){
 struct Sender{
     Wire& wire;atomic<bool> batch;atomic<uint64_t> count{0};atomic<int> meter{0};
     array<uint8_t,3*1925> data{};size_t used=0;uint64_t last=0,nextMeter=0;unsigned prior=0;
+    bool native=false,playing=false;
+    bool endBurst(){
+        if(!native||!exchange(playing,false))return true;
+        meter=0;nextMeter=last=0;
+        auto size=exchange(used,0);
+        if(wire.closed)return false;
+        // Do not release pre-mute data past the volume acknowledgement barrier.
+        if(wire.holdSpeaker.load()||wire.generation.load()!=prior)size=0;
+        // An incomplete batch always has room for a one-byte binary message.
+        data[size]=0x82;data[size+1]=1;data[size+2]=5;
+        if(!wire.write(data.data(),size+3))return false;
+        count+=size/1925;
+        return true;
+    }
     bool emit(const uint8_t* p,size_t n){
         if(n!=1920||wire.closed)return false;
+        if(wire.holdSpeaker.load()){used=0;meter=0;return endBurst();}
+        playing=true;
         const auto stamp=now();if(stamp>=nextMeter){meter=level(p,n);nextMeter=stamp+100;}
         auto gen=wire.generation.load();if(stamp-last>90||gen!=prior){used=0;prior=gen;}
         auto ptr=data.data()+used;
@@ -584,9 +652,14 @@ struct Host::Impl {
     condition_variable cv, images;
     uint64_t imageSeq=0, nextNativeFrame=0;
     unsigned webViewers=0, fastViewers=0;
+    // Published JPEGs are never modified. Slow consumers only retain their current frame.
+    shared_ptr<Bytes> latest;
+    bool previewPosted=false; // guarded by mu
+    atomic<bool> changePosted{false};
 
     deque<function<void()>> jobs;
     View v;
+    PlaybackVolume playback;
     Stats stats;
     Record record;
     Str lastReport="{}",webKey=token(),webPhone=token(),key,proof,resume;
@@ -609,7 +682,20 @@ struct Host::Impl {
         worker=thread([this]{run();});
     }
     ~Impl(){shutdown();if(worker.joinable())worker.join();}
-    void notify(){PostMessageW(hwnd,HOST_CHANGED,0,0);}
+    void notify(){
+        if(!changePosted.exchange(true) && !PostMessageW(hwnd,HOST_CHANGED,0,0))
+            changePosted=false;
+    }
+    void publishPreview(Bytes&& frame){
+        Lock l(mu);
+        if(quitting||explicitStop||v.phase!="active"||!v.opt.camera||(!previewing&&!webViewers)||frame.empty())return;
+        latest=make_shared<Bytes>(move(frame));++imageSeq;
+        if(webViewers)images.notify_all();
+        if(previewing&&!previewPosted&&now()>=nextNativeFrame){
+            previewPosted=PostMessageW(hwnd,HOST_PREVIEW,0,0)!=FALSE;
+            if(previewPosted)nextNativeFrame=now()+72;
+        }
+    }
     void queue(function<void()> fn){if(!quitting&&jobs.size()<32){jobs.emplace_back(move(fn));cv.notify_all();}}
     void shutdown(){{Lock l(mu);quitting=true;usb.cancel=true;}cv.notify_all();images.notify_all();}
     void revoke(){
@@ -714,7 +800,8 @@ struct Host::Impl {
         v.checking=v.busy=true;v.note.clear();
         if(!startup)notify();
         queue([this,phone]{
-            bool mic=false,playback=NativeAudio::cable(mic),obs=NativeVideo::obs();
+            wstring cableName;
+            bool mic=false,playback=NativeAudio::cable(mic,&cableName),obs=NativeVideo::obs();
             Str issue;wstring message;
             try{
                 auto path=locateAdb();
@@ -731,7 +818,7 @@ struct Host::Impl {
             }catch(const Error& e){issue=e.issue;message=e.text;}
             catch(...){issue="adb";message=L"未能检测平台工具，请检查文件和读取权限。";}
             Lock l(mu);
-            v.adb=issue!="adb";v.cable=playback;v.micCable=mic;v.obs=obs;
+            v.adb=issue!="adb";v.cable=playback;v.micCable=mic;v.obs=obs;v.cableName=move(cableName);
             v.issue=issue;v.note=message;v.busy=v.checking=false;
             notify();
         });
@@ -819,6 +906,9 @@ struct Host::Impl {
         if(n!=1||!(next.camera||next.mic||next.speaker))return false;
         if(web&&channel!=(cfg.mic!=next.mic?"mic":cfg.camera!=next.camera?"camera":"speaker"))return false;
         cfg.speaker=next.speaker;cfg.mic=next.mic;cfg.camera=next.camera;
+        if(!before.mic && cfg.mic && cfg.speaker && v.cable && v.live &&
+           (cfg.route=="system" || cfg.route=="phone" || cfg.route=="pc"))
+            cfg.route=v.route=="pc" ? "pc" : "phone";
         if(cfg.mic&&cfg.route=="system")cfg.route="phone";
         if(!validRoute(cfg.route,cfg.mic,v.cable)){
             v.note=L"声音模式不可用，请检查当前播放设备。";notify();return false;
@@ -867,6 +957,28 @@ struct Host::Impl {
         }
         notify();return true;
     }
+    bool volumeLocked(int value,bool silence,bool local,bool opening=false){
+        if(!link||!v.native||v.phase!="active"||!v.live||!v.opt.speaker||v.blocked||
+           quitting||explicitStop||value<0||value>100||jobs.size()>=32)return false;
+        if(playback.precise&&!playback.refused&&v.systemVolume==value&&v.speakerMuted==silence)return true;
+        int id=playback.submit(v,value,silence,now(),opening);
+        auto w=link;
+        w->holdSpeaker.store(playback.waiting);
+        queue([this,w,value,silence,id]{
+            {
+                Lock l(mu);
+                if(link!=w||explicitStop||!v.opt.speaker||quitting||(id&&id!=playback.pending))return;
+            }
+            Obj cmd;put(cmd,L"type","control");put(cmd,L"name","systemVolume");put(cmd,L"value",value);
+            if(id){put(cmd,L"volumeId",id);put(cmd,L"speakerMuted",silence);}
+            w->sendJson(cmd);
+        });
+        if(local&&audio&&playback.precise)audio->volume(value,silence);
+        notify();return true;
+    }
+    bool volumeKeysLocked() const{
+        return !quitting&&!explicitStop&&PlaybackVolume::keys(v);
+    }
     bool change(const Str& name,const Str& route,int value,const wstring& pair={},bool browser=false){
         Lock l(mu);
         if(!link||v.phase!="active"||v.switching||(browser&&v.pair!=pair)||quitting)return false;
@@ -878,12 +990,13 @@ struct Host::Impl {
         if(name=="route"){
             if(!v.opt.speaker||!v.live||!validRoute(route,v.opt.mic,v.cable)||(route=="phone"&&v.blocked))return false;
             requested.route=v.opt.route=route;link->generation++;
-            if(audio)audio->route(route,!v.blocked);
+            if(audio)audio->route(route,!v.blocked,true);
             v.note=L"正在切换声音输出…";notify();return true;
         }
         if(jobs.size()>=32)return false;
         if(name=="systemVolume"){
-            if(!v.native||!v.opt.speaker||value<0||value>100)return false;
+            if(v.route=="pc"||!audio||audio->current()!=v.route)return false;
+            return volumeLocked(value,false,true);
         }else if(name=="mute"){
             if(!v.opt.mic)return false;
             v.muted=value!=0;pendingMute=v.muted;if(audio)audio->mute(v.muted);
@@ -891,7 +1004,7 @@ struct Host::Impl {
         else return false;
         auto w=link;queue([name,w,value]{
             Obj cmd;put(cmd,L"type","control");put(cmd,L"name",name);
-            if(name=="systemVolume")put(cmd,L"value",value);else put(cmd,L"value",value!=0);
+            put(cmd,L"value",value!=0);
             w->sendJson(cmd);
         });
         notify();return true;
@@ -931,6 +1044,7 @@ struct Host::Impl {
         Obj data,drivers,info=record.counters();
         put(drivers,L"obs",v.obs);put(drivers,L"cable",v.cable);
         put(drivers,L"adb",v.adb);put(drivers,L"micCable",v.micCable);
+        if(!v.cableName.empty())put(drivers,L"cableName",v.cableName);
         put(drivers,L"issue",v.issue);put(data,L"drivers",drivers);
         put(data,L"version",version);put(data,L"phase",v.phase);put(data,L"pair",v.pair);put(data,L"demo",false);
         put(data,L"native",v.native);put(data,L"reconnecting",v.reconnecting);put(data,L"repair",true);
@@ -939,11 +1053,13 @@ struct Host::Impl {
         put(opt,L"mirror",v.opt.mirror);put(data,L"opt",opt);put(info,L"mirror",v.opt.mirror);
         put(data,L"videoLabel",v.videoLabel);put(data,L"lastReport",parse(lastReport));
         put(info,L"route",v.route);put(info,L"requestedRoute",v.opt.route);put(info,L"routeError",record.routeError);
+        put(info,L"outputName",v.outputName);
         put(info,L"blocked",v.blocked);put(info,L"live",v.live);put(info,L"muted",v.muted);
         put(info,L"meterOnly",v.meterOnly);put(info,L"dim",record.dim);put(info,L"previewOnly",record.previewOnly);
         put(info,L"previewPaused",record.paused);put(info,L"capture",v.capture);put(info,L"codec",record.codec);
         put(info,L"micLevel",v.micLevel);put(info,L"speakerLevel",record.speakerLevel);
         if(v.systemVolume>=0)put(info,L"systemVolume",v.systemVolume);
+        put(info,L"volumeLinked",v.volumeLinked);put(info,L"speakerMuted",v.speakerMuted);
 
         if(v.phase=="active"){
             put(info,L"camera",v.opt.camera?v.videoStatus:L"已关闭");
@@ -973,22 +1089,22 @@ struct Host::Impl {
         uint64_t seq=0;
         using Clock=chrono::steady_clock;
         Clock::time_point next{};
-        Str jpg;
         while(!w->closed&&!quitting){
-            jpg.clear();
+            shared_ptr<Bytes> jpg;
             {
                 unique_lock<mutex> l(mu);
                 auto ended=[&]{return quitting||conn!=link||v.phase!="active"||!v.opt.camera||!v.live;};
                 if(!smooth&&fastViewers)images.wait_until(l,next,ended);
-                images.wait_for(l,420ms,[&]{return ended()||(!v.jpeg.empty()&&imageSeq!=seq);});
+                images.wait_for(l,420ms,[&]{return ended()||(latest&&imageSeq!=seq);});
                 if(ended())return;
-                if(!v.jpeg.empty()&&seq!=imageSeq){
+                if(latest&&seq!=imageSeq){
                     seq=imageSeq;
-                    jpg.assign(v.jpeg.begin(),v.jpeg.end());
+                    jpg=latest;
                     if(!smooth)next=Clock::now()+83ms;
                 }
             }
-            if(!w->sendFrame(2,jpg)||w->frame(msg,false)!=1||msg.size()!=1||msg[0]!='n')return;
+            const auto payload=jpg ? string_view(reinterpret_cast<const char*>(jpg->data()),jpg->size()) : string_view{};
+            if(!w->sendFrame(2,payload)||w->frame(msg,false)!=1||msg.size()!=1||msg[0]!='n')return;
         }
     }
     void handle(const shared_ptr<Wire>& w){
@@ -1093,17 +1209,41 @@ struct Host::Impl {
         }
         w->timeouts(14000);
         Sender sender{*w,native&&cfg.speaker&&!cfg.camera&&!cfg.mic};
+        sender.native=native;
         auto a=make_shared<NativeAudio>();
         struct Cleanup{shared_ptr<NativeAudio> a;~Cleanup(){a->stop();}} cleanup{a};
-        NativeVideo vid([this](Bytes&& preview){
-            Lock l(mu);
-            if(quitting||explicitStop||v.phase!="active"||!v.opt.camera||(!previewing&&!webViewers))return;
-            v.jpeg=move(preview);v.jpegSeq=++imageSeq;
-            if(webViewers)images.notify_all();
-            if(previewing&&now()>=nextNativeFrame){nextNativeFrame=now()+72;notify();}
-        });
+        NativeVideo vid([this](Bytes&& preview){publishPreview(move(preview));});
         if(cfg.camera)vid.start(fmt.w,fmt.h,fmt.fps);
-        if(cfg.mic||cfg.speaker)a->start(cfg.speaker,cfg.mic,native,[&](const uint8_t* data,size_t n){return sender.emit(data,n);});
+        auto startAudio=[&](const Settings& channels){
+            NativeAudio::VolumeChanged changed;
+            if(native&&channels.speaker)changed=[this,w](int value,bool silence,bool opening){
+                Lock l(mu);
+                if(w!=link||!playback.precise||!audio||!audio->volumeLinked())return;
+                if(opening){
+                    v.volumeLinked=audio->volumeLinked();
+                    v.route=audio->current();
+                    v.outputName=audio->outputName();
+                    notify();
+                }
+                if(!volumeLocked(value,silence,false,opening)&&opening){
+                    playback.waiting=playback.refused=true;
+                    w->holdSpeaker.store(true);
+                }
+            };
+            a->start(channels.speaker,channels.mic,native,[&](const uint8_t* data,size_t n){
+                return sender.emit(data,n);
+            },move(changed),-1,false,[&sender]{return sender.endBurst();},[this,w]{
+                Lock l(mu);
+                if(w!=link||!audio||explicitStop||quitting||v.phase!="active"||!v.opt.speaker)return;
+                v.route=audio->current();
+                v.outputName=audio->outputName();
+                v.volumeLinked=playback.precise&&audio->volumeLinked();
+                record.routeError=audio->error();
+                if(now()>=retainNote)v.note=record.routeError;
+                notify();
+            });
+        };
+        if(cfg.mic||cfg.speaker)startAudio(cfg);
         Obj ready;
         {
             Lock l(mu);if(explicitStop||quitting)return;
@@ -1152,21 +1292,23 @@ struct Host::Impl {
                     if(audioChange){
                         // A user can select a virtual device after entering follow mode.
                         // Re-read that selection only when explicitly adding a mic.
-                        bool resnapshot=!cfg.mic&&next.mic&&cfg.route=="system";
+                        bool resnapshot=!cfg.mic&&next.mic&&(cfg.route=="system"||cfg.route=="phone");
                         a->stop((next.mic||next.speaker)&&!resnapshot);
                         sender.used=0;sender.meter=0;sender.last=0;
-                        if(next.speaker||next.mic)
-                            a->start(next.speaker,next.mic,native,[&](const uint8_t* data,size_t n){return sender.emit(data,n);});
+                        if(next.speaker||next.mic)startAudio(next);
                     }
                     {
                         Lock l(mu);if(explicitStop||quitting)return;
-                        if(!next.camera){v.jpeg.clear();v.videoStatus.clear();v.capture.clear();record.codec.clear();
+                        if(!next.camera){latest.reset();v.videoStatus.clear();v.capture.clear();record.codec.clear();
                             previewing=false;images.notify_all();record.fps=0;}
                         if(!next.mic||!cfg.mic){v.micLevel=0;v.muted=false;pendingMute.reset();}
-                        if(!next.speaker){v.systemVolume=-1;v.blocked=false;v.route="pc";}
+                        if(!next.speaker){playback.reset(v);w->holdSpeaker.store(false);v.blocked=false;v.route="pc";v.outputName.clear();}
                         v.meterOnly=next.mic&&a->meterOnly();
                         if(next.mic)a->mute(v.muted);
-                        if(next.speaker&&audioChange)a->route(next.route,cfg.speaker&&v.live&&!v.blocked);
+                        if(next.speaker&&audioChange){
+                            if(playback.precise)a->volume(v.systemVolume,v.speakerMuted);
+                            a->route(next.route,cfg.speaker&&v.live&&!v.blocked);
+                        }
                         sender.batch=native&&next.speaker&&!next.mic&&!next.camera;
                         v.opt=requested=cfg=next;mode=fmt=changedFmt;
                         v.videoLabel=cfg.camera?to_wstring(fmt.w)+L" × "+to_wstring(fmt.h)+L" · "+to_wstring(fmt.fps)+L" fps":L"";
@@ -1190,14 +1332,26 @@ struct Host::Impl {
                         }
                     }
                     update(v.capture,wide(field(o,L"capture")));
-                    if(native&&cfg.speaker)update(v.systemVolume,number(o,L"systemVolume",v.systemVolume,100));
+                    if(native&&cfg.speaker){
+                        if(playback.report(v,o,t)){
+                            if(playback.precise)a->volume(v.systemVolume,v.speakerMuted);
+                            changed=true;
+                        }
+                        // A quieter or muted startup target must reach the phone before PCM.
+                        w->holdSpeaker.store(playback.waiting||v.speakerMuted);
+                        if(o.HasKey(L"volumeAck")&&!playback.precise)update(v.blocked,true);
+                    }
                     record.played=number(o,L"played");record.underruns=number(o,L"underruns");
                     record.lost=number(o,L"lostSamples");record.overruns=number(o,L"overruns");
                     record.mobileDrops=number(o,L"mobileDrops");record.dim=flag(o,L"dim");
                     record.speakerBlocks=sender.count;record.speakerLevel=sender.meter;
                     if(cfg.speaker){
                         a->route(requested.route,v.live&&!v.blocked);
-                        update(v.route,a->current());
+                        auto actual=a->current();
+                        if(actual!=v.route)w->generation++;
+                        update(v.route,actual);
+                        update(v.outputName,a->outputName());
+                        update(v.volumeLinked,playback.precise&&a->volumeLinked());
                         if(v.route=="both"&&requested.route=="phone"&&a->manualOverride()){
                             requested.route=v.opt.route="both";changed=true;
                         }
@@ -1205,6 +1359,7 @@ struct Host::Impl {
                     record.routeError=a->error();
                     auto notice=wide(field(o,L"notice"));
                     if(!record.routeError.empty())notice=record.routeError;
+                    if(playback.refused)notice=L"手机未确认安全音量，已暂停传声。请重新调节音量。";
                     if(!v.switching&&t>=retainNote)update(v.note,notice);
                 }
                 if(cfg.mic&&o.HasKey(L"meter"))update(v.micLevel,number(o,L"meter",0,1000)/10);
@@ -1244,7 +1399,7 @@ struct Host::Impl {
                     Lock l(mu);record.frames=frames;record.drops=drops;record.errors=errors;
                     record.fps=want;record.paused=want==0;record.previewOnly=previewOnly;
                     if(v.videoStatus!=label){v.videoStatus=label;changed=true;}
-                    if(!show&&!v.jpeg.empty()){v.jpeg.clear();changed=true;}
+                    if(!previewing&&!webViewers)latest.reset();
                 }
             }
             if(changed)notify();
@@ -1263,14 +1418,22 @@ struct Host::Impl {
             if(!explicitStop&&v.note.empty())v.note=L"连接已结束，请重新连接。";
         }
         v.phase="idle";v.pair.clear();v.native=v.live=v.blocked=v.meterOnly=false;
-        v.jpeg.clear();v.videoStatus.clear();v.capture.clear();v.videoLabel.clear();
-        v.systemVolume=-1;v.micLevel=0;v.route="pc";previewing=false;nextNativeFrame=0;
+        latest.reset();v.videoStatus.clear();v.capture.clear();v.videoLabel.clear();
+        playback.reset(v);v.micLevel=0;v.route="pc";v.outputName.clear();previewing=false;nextNativeFrame=0;
         notify();cv.notify_all();
     }
 };
 Host::Host(HWND hwnd):p(make_unique<Impl>(hwnd)){}
 Host::~Host()=default;
 View Host::view(){Lock l(p->mu);return p->v;}
+// Clear before reading state so a concurrent change can post another notification.
+void Host::beginUpdate(){p->changePosted=false;}
+shared_ptr<vector<uint8_t>> Host::takePreview(){
+    Lock l(p->mu);
+    p->previewPosted=false;
+    if(!p->previewing||!p->v.opt.camera||p->v.phase!="active")return {};
+    return p->webViewers ? p->latest : exchange(p->latest,{});
+}
 void Host::recheck(){p->recheck();}
 void Host::scan(bool popup){p->scan(popup);}
 void Host::connect(Settings cfg){p->launch(cfg);}
@@ -1279,8 +1442,18 @@ void Host::allow(wstring code){p->approve(code);}
 void Host::stop(){p->stop();}
 void Host::route(Str key){p->change("route",key,0);}
 void Host::volume(int value){p->change("systemVolume","",value);}
+bool Host::volumeKeys(){Lock l(p->mu);return p->volumeKeysLocked();}
+void Host::volumeKey(UINT key){
+    Lock l(p->mu);
+    if(!p->volumeKeysLocked()||p->v.switching)return;
+    int n=p->v.systemVolume;bool mute=p->v.speakerMuted;
+    if(PlaybackVolume::key(key,n,mute))p->volumeLocked(n,mute,true);
+}
 void Host::mute(bool value){p->change("mute","",int(value));}
-void Host::preview(bool value){Lock l(p->mu);p->previewing=value;p->nextNativeFrame=0;}
+void Host::preview(bool value){
+    Lock l(p->mu);p->previewing=value;p->nextNativeFrame=0;
+    if(!value&&!p->webViewers)p->latest.reset();
+}
 void Host::change(const Str& name,const Str& value){
     if(name=="mirror"&&(value=="1"||value=="0"))p->change(name,"",value=="1");
 }

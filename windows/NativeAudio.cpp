@@ -9,6 +9,7 @@
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
 #include <endpointvolume.h>
+#include <emmintrin.h>
 #include <wrl.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
@@ -78,6 +79,19 @@ std::wstring deviceId(IMMDevice* device) {
     return raw;
 }
 
+std::wstring displayName(IMMDevice* device) {
+    ComPtr<IPropertyStore> props;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &props))) return {};
+    PROPVARIANT v{};
+    std::wstring label;
+    if (SUCCEEDED(props->GetValue(PKEY_Device_DeviceDesc, &v)) && v.vt == VT_LPWSTR && v.pwszVal) {
+        auto n = wcsnlen_s(v.pwszVal, 65);
+        if (n && n <= 64 && !wcspbrk(v.pwszVal, L"\r\n\t<>")) label.assign(v.pwszVal,n);
+    }
+    PropVariantClear(&v);
+    return label;
+}
+
 // Mix format and localized display names do not distinguish VB-CABLE's two
 // render pins. The mic may use only the original speaker pin.
 enum class Cable { none, standard, multi, other };
@@ -98,6 +112,20 @@ static_assert(sameName(L"CABLE In 16 Ch", L"cablein16ch") &&
               sameName(L"CABLE In 16ch", L"cablein16ch") &&
               !sameName(L"CABLE In 16ch", L"cableinput"));
 
+// Windows edits DeviceDesc when a user renames an endpoint. Driver identity
+// and endpoint form remain stable, including with a translated display name.
+constexpr Cable classifyCable(bool vb, bool driver, DWORD form, bool namedInput, bool namedMulti) {
+    if (!vb) return Cable::none;
+    if (form == LineLevel && (driver || namedMulti)) return Cable::multi;
+    if (form == Speakers && namedMulti) return Cable::multi;
+    if (form == Speakers && (driver || namedInput)) return Cable::standard;
+    return Cable::other;
+}
+static_assert(classifyCable(true,true,Speakers,false,false)==Cable::standard &&
+              classifyCable(true,true,LineLevel,false,false)==Cable::multi &&
+              classifyCable(false,true,Speakers,true,false)==Cable::none &&
+              classifyCable(true,false,Headphones,true,false)==Cable::other);
+
 Cable cableType(IMMDevice* device) {
     ComPtr<IPropertyStore> props;
     check(device->OpenPropertyStore(STGM_READ, &props));
@@ -113,14 +141,16 @@ Cable cableType(IMMDevice* device) {
     const DWORD form = SUCCEEDED(props->GetValue(PKEY_AudioEndpoint_FormFactor, &value)) &&
                        value.vt == VT_UI4 ? value.ulVal : UnknownFormFactor;
     PropVariantClear(&value);
-    if (form == Speakers && matches(PKEY_Device_DeviceDesc, L"cableinput")) return Cable::standard;
-    if ((form == LineLevel || form == Speakers) &&
-        matches(PKEY_Device_DeviceDesc, L"cablein16ch")) return Cable::multi;
-    return Cable::other;
+    static constexpr PROPERTYKEY matchingId =
+        {{0xa8b865dd,0x2e3d,0x4094,{0xad,0x97,0xe5,0x93,0xa7,0x0c,0x75,0xd6}},8};
+    return classifyCable(true, matches(matchingId,L"vbaudiovacwdm"), form,
+                         matches(PKEY_Device_DeviceDesc,L"cableinput"),
+                         matches(PKEY_Device_DeviceDesc,L"cablein16ch"));
 }
 
-ComPtr<IMMDevice> findCable(IMMDeviceEnumerator* e, bool* playback=nullptr) {
+ComPtr<IMMDevice> findCable(IMMDeviceEnumerator* e, bool* playback=nullptr, Cable wanted=Cable::standard) {
     ComPtr<IMMDeviceCollection> list;
+    ComPtr<IMMDevice> found;
     check(e->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &list));
     UINT count = 0;
     check(list->GetCount(&count));
@@ -130,12 +160,15 @@ ComPtr<IMMDevice> findCable(IMMDeviceEnumerator* e, bool* playback=nullptr) {
         try {
             const auto type = cableType(d.Get());
             if (playback && playbackCable(type)) *playback = true;
-            if (type == Cable::standard) return d;
+            if (type == wanted) {
+                if (found) return {}; // No arbitrary choice between duplicate drivers.
+                found = d;
+            }
         } catch (HRESULT) {
             // An endpoint disappeared during enumeration. Keep checking the others.
         }
     }
-    return {};
+    return found;
 }
 
 constexpr std::array<ERole, 3> roles{eConsole, eMultimedia, eCommunications};
@@ -323,10 +356,6 @@ public:
         restoreLocked();
         if (registered) enumerator->UnregisterEndpointNotificationCallback(defaults.Get());
     }
-    void restore() {
-        std::lock_guard<std::mutex> guard(lock);
-        restoreLocked();
-    }
     void borrow(bool mic) {
         std::lock_guard<std::mutex> guard(lock);
         if (!registered) return;
@@ -357,6 +386,110 @@ public:
                 // A disappearing endpoint must not authorize a different default.
             }
             if (!item.owned) item.expectLocal.store(false);
+        }
+    }
+};
+
+// Only the playback thread owns this temporary route. The endpoint ID comes
+// from this computer, never from a client, a saved name or a translated label.
+class PhoneOutput {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<OutputPolicy> policy;
+    std::wstring target;
+    std::array<std::wstring,2> original{};
+    bool selected(ERole role, const std::wstring& id) const {
+        auto d = roleOutput(enumerator.Get(), role);
+        return d && deviceId(d.Get()) == id;
+    }
+    // A loopback stream can open even when the shared driver is pinned to
+    // its other render endpoint. Probe the actual render direction, no Start().
+    static bool playable(IMMDevice* d) {
+        ComPtr<IAudioClient> client;
+        if (!d || FAILED(d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client))) return false;
+        WAVEFORMATEX* fmt = nullptr;
+        if (FAILED(client->GetMixFormat(&fmt))) return false;
+        HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,0,300000,0,fmt,nullptr);
+        CoTaskMemFree(fmt);
+        return SUCCEEDED(hr);
+    }
+public:
+    PhoneOutput() = default;
+    PhoneOutput(const PhoneOutput&) = delete;
+    PhoneOutput& operator=(const PhoneOutput&) = delete;
+    // A physical device selected in Windows is the new return destination.
+    // Only restore roles that actually moved onto the phone's virtual cable.
+    void observe(IMMDeviceEnumerator* e, IMMDevice* d, Cable kind) {
+        if (playbackCable(kind)) {
+            if (policy) target = deviceId(d);
+            return;
+        }
+        if (!physical(d)) return;
+        std::array<std::wstring,2> prior;
+        for (auto r : {eConsole,eMultimedia}) {
+            auto current = roleOutput(e,r);
+            if (current && physical(current.Get())) prior[r] = deviceId(current.Get());
+        }
+        if (prior[eMultimedia] != deviceId(d)) return;
+        if (!policy && FAILED(CoCreateInstance(__uuidof(OutputPolicyClient),nullptr,CLSCTX_INPROC_SERVER,
+                                               IID_PPV_ARGS(&policy)))) return;
+        enumerator = e;
+        original = std::move(prior);
+        target.clear();
+    }
+    bool select() {
+        enumerator = devices();
+        auto current = defaultOutput(enumerator.Get());
+        const bool onCable = playbackCable(cableType(current.Get()));
+        auto cable = findCable(enumerator.Get());
+        if (!playable(cable.Get())) {
+            if (onCable && playable(current.Get())) return true;
+            cable = findCable(enumerator.Get(), nullptr, Cable::multi);
+            if (!playable(cable.Get())) return false;
+        }
+        target = deviceId(cable.Get());
+        if (target == deviceId(current.Get())) return true;
+        std::array<std::wstring,2> prior;
+        for (auto r : {eConsole, eMultimedia}) {
+            auto d = roleOutput(enumerator.Get(), r);
+            if (!d || (!physical(d.Get()) && !playbackCable(cableType(d.Get())))) return false;
+            prior[r] = deviceId(d.Get());
+        }
+        if (prior[eMultimedia] != deviceId(current.Get())) return false;
+        check(CoCreateInstance(__uuidof(OutputPolicyClient), nullptr, CLSCTX_INPROC_SERVER,
+                               IID_PPV_ARGS(&policy)));
+        for (auto r : {eConsole, eMultimedia}) {
+            if (r == eMultimedia && selected(r, target) && prior[r] != target) {
+                original[r] = prior[r]; // Windows changed both roles together.
+                continue;
+            }
+            if (prior[r] == target && selected(r,target)) continue;
+            if (!selected(r, prior[r])) return false;
+            if (policy->SetDefaultEndpoint(target.c_str(), r) != S_OK) return false;
+            original[r] = prior[r];
+        }
+        return selected(eMultimedia, target) && selected(eConsole, target);
+    }
+    ~PhoneOutput() {
+        if (target.empty() || !policy) return;
+        const bool restoreBoth = !original[eConsole].empty() && !original[eMultimedia].empty() &&
+                                 original[eConsole]!=original[eMultimedia];
+        bool movedTogether = false;
+        for (auto r : {eConsole, eMultimedia}) {
+            try {
+                // Never replace a different output selected by the user.
+                const auto& expected = r==eMultimedia && movedTogether ? original[eConsole] : target;
+                if (original[r].empty() || !selected(r, expected)) continue;
+                ComPtr<IMMDevice> d;
+                check(enumerator->GetDevice(original[r].c_str(), &d));
+                DWORD state=0;
+                check(d->GetState(&state));
+                if (state==DEVICE_STATE_ACTIVE && (physical(d.Get()) || playbackCable(cableType(d.Get()))) &&
+                    selected(r, expected)) {
+                    const bool paired = r==eConsole && restoreBoth && selected(eMultimedia,target);
+                    if (SUCCEEDED(policy->SetDefaultEndpoint(original[r].c_str(), r)) && paired)
+                        movedTogether = selected(eMultimedia, original[r]);
+                }
+            } catch (...) {} // Endpoint disconnected, retain the Windows fallback.
         }
     }
 };
@@ -403,9 +536,10 @@ class Changes final : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
                                            IMMNotificationClient, IAudioEndpointVolumeCallback> {
 public:
     Event changed;
+    Event levelChanged{false};
     std::wstring id;
     GUID owner{};
-    bool process = false, allDefaults = false;
+    bool process = false, allDefaults = false, followLevel = false;
     std::atomic<bool> overridden{false};
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR dev, DWORD state) override {
         if (dev && id == dev && state != DEVICE_STATE_ACTIVE) changed.signal();
@@ -427,7 +561,9 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA n) override {
-        if (n && !n->bMuted && n->guidEventContext != owner) {
+        if (!n || n->guidEventContext == owner) return S_OK;
+        if (followLevel) levelChanged.signal();
+        else if (!n->bMuted) {
             overridden.store(true);
             changed.signal();
         }
@@ -441,7 +577,7 @@ struct DeviceWatch {
 
     DeviceWatch(IMMDeviceEnumerator* e, IMMDevice* d, bool process, bool allDefaults = false)
         : enumerator(e), watch(Make<Changes>()) {
-        require(watch && watch->changed.h);
+        require(watch && watch->changed.h && watch->levelChanged.h);
         watch->process = process;
         watch->allDefaults = allDefaults;
         watch->id = deviceId(d);
@@ -451,33 +587,98 @@ struct DeviceWatch {
     ~DeviceWatch() { enumerator->UnregisterEndpointNotificationCallback(watch.Get()); }
 };
 
-struct RouteGuard : DeviceWatch {
+// One integer for each atomic handoff. The logical phone mute is independent
+// of the temporary Windows mute which keeps the headphones quiet.
+struct VolumeRoute {
+    static constexpr int muteBit = 128;
+    static int encode(int percent, bool muted) {
+        return std::clamp(percent, 0, 100) | (muted ? muteBit : 0);
+    }
+    static int percent(int value) { return value & (muteBit - 1); }
+    static bool muted(int value) { return (value & muteBit) != 0; }
+    static int rounded(float scalar) { return int(scalar * 100.f + .5f); }
+
     ComPtr<IAudioEndpointVolume> volume;
+    GUID owner{};
+    int current = -1;
+    float original = 0;
+    BOOL originalMute = FALSE;
+    bool phoneOnly = false;
+
+    void apply(int value) {
+        if (value == current) return;
+        const bool silence = phoneOnly || muted(value);
+        if (silence) check(volume->SetMute(TRUE, &owner));
+        if (percent(value) != percent(current))
+            check(volume->SetMasterVolumeLevelScalar(percent(value) / 100.f, &owner));
+        if (!silence) check(volume->SetMute(FALSE, &owner));
+        current = value;
+    }
+    void begin(int initial, bool phone) {
+        check(volume->GetMasterVolumeLevelScalar(&original));
+        check(volume->GetMute(&originalMute));
+        phoneOnly = phone;
+        current = encode(rounded(original), originalMute != FALSE);
+        if (phoneOnly && !originalMute) check(volume->SetMute(TRUE, &owner));
+        apply(encode(std::min(percent(initial), percent(current)),
+                     originalMute || (phoneOnly && muted(initial))));
+    }
+    bool external() {
+        BOOL mute = FALSE;
+        check(volume->GetMute(&mute));
+        if (phoneOnly && !mute) check(volume->SetMute(TRUE, &owner));
+        float scalar = 0;
+        check(volume->GetMasterVolumeLevelScalar(&scalar));
+        const int level = rounded(scalar);
+        // A system slider may unmute as part of changing the level. An unmute
+        // at unchanged volume instead represents the keyboard mute toggle.
+        bool logical = mute != FALSE;
+        if (phoneOnly) logical = mute ? muted(current) : level == percent(current) && !muted(current);
+        const int next = encode(level, logical);
+        return std::exchange(current, next) != next;
+    }
+    bool restore(IAudioEndpointVolume* target) const noexcept {
+        if (FAILED(target->SetMasterVolumeLevelScalar(original, &owner))) return false;
+        return SUCCEEDED(target->SetMute(originalMute, &owner));
+    }
+};
+
+struct RouteGuard : DeviceWatch {
+    VolumeRoute level;
     bool registered = false, ownsMute = false;
     bool& manual;
+    std::atomic<bool>& linked;
 
-    RouteGuard(IMMDeviceEnumerator* e, IMMDevice* d, bool process, bool& userOverride)
-        : DeviceWatch(e, d, process), manual(userOverride) {}
+    RouteGuard(IMMDeviceEnumerator* e, IMMDevice* d, bool process, bool& userOverride,
+               std::atomic<bool>& active)
+        : DeviceWatch(e, d, process), manual(userOverride), linked(active) {}
 
-    void silence(IMMDevice* endpoint, const Event& cancel) {
-        check(endpoint->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &volume));
-        check(volume->RegisterControlChangeNotify(watch.Get()));
+    void listen(IMMDevice* endpoint, bool follow) {
+        watch->followLevel = follow;
+        level.owner = watch->owner;
+        check(endpoint->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &level.volume));
+        check(level.volume->RegisterControlChangeNotify(watch.Get()));
         registered = true;
+    }
+    void silence(IMMDevice* endpoint, const Event& cancel) {
+        listen(endpoint, false);
         BOOL muted = FALSE;
-        check(volume->GetMute(&muted));
+        check(level.volume->GetMute(&muted));
         if (!muted && !cancel.set() && !watch->changed.set()) {
-            const HRESULT hr = volume->SetMute(TRUE, &watch->owner);
+            const HRESULT hr = level.volume->SetMute(TRUE, &watch->owner);
             check(hr);
             ownsMute = hr == S_OK; // S_FALSE means the endpoint was already muted.
         }
     }
     bool restore(IAudioEndpointVolume* target) noexcept {
+        if (level.phoneOnly) return level.restore(target);
         BOOL muted = FALSE;
         if (FAILED(target->GetMute(&muted))) return false;
         return !muted || watch->overridden.load() || SUCCEEDED(target->SetMute(FALSE, &watch->owner));
     }
     ~RouteGuard() {
-        if (ownsMute && !watch->overridden.load() && !restore(volume.Get())) {
+        linked.store(false);
+        if ((level.phoneOnly || (ownsMute && !watch->overridden.load())) && !restore(level.volume.Get())) {
             // A format change may invalidate the volume interface. Retry only on
             // the original endpoint. Never unmute the newly selected default.
             ComPtr<IMMDevice> device;
@@ -486,7 +687,7 @@ struct RouteGuard : DeviceWatch {
                 SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
                                            nullptr, &replacement))) restore(replacement.Get());
         }
-        if (registered) volume->UnregisterControlChangeNotify(watch.Get());
+        if (registered) level.volume->UnregisterControlChangeNotify(watch.Get());
         if (watch->overridden.load()) manual = true;
     }
 };
@@ -495,11 +696,24 @@ struct Stream {
     Event event{false};
     ComPtr<IAudioClient> client;
     bool running = false;
-    void open(IMMDevice* device, bool capture, const Event* cancel = nullptr) {
+    bool floating = false;
+    void open(IMMDevice* device, bool capture, const Event* cancel = nullptr, bool preferFloat = false) {
         require(event.h != nullptr);
         if (cancel) client = processCapture(*cancel);
         else check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client));
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+        if (capture && !cancel && preferFloat) {
+            // Windows' 16-bit converter dithers digital silence. Read the engine
+            // mix before that conversion and quantize exactly once for the wire.
+            constexpr WAVEFORMATEX fp{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0};
+            HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                streamFlags | AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, &fp, nullptr);
+            if (SUCCEEDED(hr)) floating = true;
+            else {
+                client.Reset();
+                check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client));
+            }
+        }
+        if (!floating) check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
               streamFlags | (capture ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0),
               capture ? 0 : 300000, 0, &format, nullptr));
         check(client->SetEventHandle(event.h));
@@ -515,11 +729,33 @@ struct Stream {
     ~Stream() { if (running) client->Stop(); }
 };
 
+// x64 SSE2, two stereo frames per load. Preserve even a single PCM16 unit.
+void quantizeStereo(BYTE* dst, const BYTE* src, UINT32 count) {
+    const auto unit = _mm_set1_ps(32768.f);
+    const auto lo = _mm_set1_ps(-1.f), hi = _mm_set1_ps(1.f);
+    auto convert = [&](const float* ptr) {
+        auto v = _mm_loadu_ps(ptr);
+        v = _mm_and_ps(_mm_cmpord_ps(v, v), v);
+        return _mm_cvtps_epi32(_mm_mul_ps(_mm_min_ps(hi, _mm_max_ps(lo, v)), unit));
+    };
+    auto p = reinterpret_cast<const float*>(src);
+    for (; count >= 4; count -= 4, p += 8, dst += 16) {
+        auto s = _mm_packs_epi32(convert(p), convert(p + 4));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), s);
+    }
+    if (count) {
+        float tail[8]{};
+        std::memcpy(tail, p, count * 8);
+        auto s = _mm_packs_epi32(convert(tail), convert(tail + 4));
+        std::memcpy(dst, &s, count * 4);
+    }
+}
+
 // Always return the borrowed packet to WASAPI before calling the transport.
 struct Packet {
     std::vector<BYTE> data;
     bool discontinuity = false;
-    bool read(IAudioCaptureClient* capture) {
+    bool read(IAudioCaptureClient* capture, bool floating = false) {
         BYTE* src = nullptr;
         UINT32 count = 0;
         DWORD flags = 0;
@@ -533,7 +769,8 @@ struct Packet {
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::memset(data.data(), 0, data.size());
             else {
                 require(src != nullptr);
-                std::memcpy(data.data(), src, data.size());
+                if (floating) quantizeStereo(data.data(), src, count);
+                else std::memcpy(data.data(), src, data.size());
             }
         } catch (...) {
             capture->ReleaseBuffer(count);
@@ -547,6 +784,7 @@ struct Packet {
 struct Framer {
     const NativeAudio::Send& send;
     bool quiet;
+    const NativeAudio::EndBurst* finish = nullptr;
     unsigned silent = 15;
     size_t used = 0;
     std::array<BYTE, bytes> pending{};
@@ -559,7 +797,8 @@ struct Framer {
             else if (silent == 15) return true;
             else ++silent;
         }
-        return send(data, bytes);
+        if (!send(data, bytes)) return false;
+        return !quiet || silent != 15 || !finish || !*finish || (*finish)();
     }
     bool feed(const Packet& packet) {
         if (packet.discontinuity) used = 0;
@@ -607,12 +846,19 @@ struct NativeAudio::Impl {
     std::mutex lifecycle, state, input;
     std::unique_ptr<OutputLease> outputLease;
     std::thread captureThread, renderThread;
-    Event configure, endMic, micReady, micWake{false};
+    Event configure, endMic, micReady, micWake{false}, volumeWake{false};
     bool stopped = true, speaker = false, microphone = false, native = false, ready = false;
+    bool chooseOutput = false;
     std::string requested = "phone", actual = "pc";
     std::wstring playbackError, micError;
     bool manualOutput = false;
     Send send;
+    VolumeChanged volumeChanged;
+    EndBurst endBurst;
+    OutputChanged outputChanged;
+    std::wstring deviceName;
+    std::atomic<int> requestedLevel{-1};
+    std::atomic<bool> linked{false};
     std::atomic<bool> meter{false};
     std::array<int16_t, frames * 16> samples{};
     size_t head = 0, queued = 0;
@@ -627,40 +873,59 @@ struct NativeAudio::Impl {
 
     // False means the transport rejected a packet. Do not reopen and mute the
     // endpoint again until the host explicitly changes the route or readiness.
-    bool capture(const std::string& key, bool& manual, bool& endpointOnly) {
+    bool capture(const std::string& key, bool& manual, bool& endpointOnly, PhoneOutput* session,
+                 bool pauseCable) {
         auto e = devices();
         auto device = defaultOutput(e.Get());
         const auto cable = cableType(device.Get());
-        const bool phone = key == "phone" && !manual;
         const bool system = key == "system";
         // Both phone modes use one Windows mix, before endpoint volume. Exclude
         // our own process tree (including virtual mic rendering) in either mode.
         // Following Windows is intentionally restricted to the selected VB pin.
         const bool process = !system && !endpointOnly;
+        const bool canLink = volumeChanged && ((process && (key == "phone" || key == "both")) ||
+                                               (system && playbackCable(cable) && !microphone));
+        const int initial = requestedLevel.load();
+        const bool follow = canLink && initial >= 0;
+        if (follow) manual = false;
+        const bool phone = key == "phone" && !manual;
         Stream stream;
-        RouteGuard guard(e.Get(), device.Get(), process, manual);
+        RouteGuard guard(e.Get(), device.Get(), process, manual, linked);
         auto& changed = guard.watch->changed;
         if (deviceId(defaultOutput(e.Get()).Get()) != guard.watch->id) return true;
-        HANDLE waits[]{configure.h, changed.h, stream.event.h};
+        if (system && session) {
+            try { session->observe(e.Get(),device.Get(),cable); } catch (HRESULT) {}
+        }
+        const auto label = displayName(device.Get());
+        {
+            std::lock_guard<std::mutex> lock(state);
+            deviceName = label;
+        }
+        HANDLE waits[]{configure.h, changed.h, volumeWake.h, guard.watch->levelChanged.h, stream.event.h};
         // In process-loopback mode the virtual microphone is excluded and
         // render() suppresses it while this cable belongs to Windows playback.
-        if ((microphone && (system || (!process && cable != Cable::none))) || (system && !playbackCable(cable))) {
+        if ((microphone && (system || (!process && cable != Cable::none))) ||
+            (system && (!playbackCable(cable) || pauseCable))) {
             if (microphone && system)
                 status("pc", L"VB-CABLE 正用于麦克风，不能同时作为手机播放设备。");
             else if (microphone)
                 status("pc", L"VB-CABLE 正用于麦克风。请将 Windows 声音输出切回显示器或耳机。");
-            else
-                status("system", L"在 Windows 选择 VB-Audio 的「扬声器」或「CABLE In 16 Ch」后由手机播放。");
+            else if (pauseCable && playbackCable(cable))
+                status("pc", L"未找到可用的电脑输出。手机已暂停，请在 Windows 选择耳机。");
+            else status("pc");
+            if (outputChanged) outputChanged();
             require(WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_FAILED);
             return true;
         }
         ComPtr<IAudioCaptureClient> client;
         try {
-            stream.open(device.Get(), true, process ? &configure : nullptr);
+            stream.open(device.Get(), true, process ? &configure : nullptr, native && system);
             check(stream.client->GetService(IID_PPV_ARGS(&client)));
-            stream.start();
-            UINT32 available = 0;
-            check(client->GetNextPacketSize(&available));
+            if (!follow) {
+                stream.start();
+                UINT32 available = 0;
+                check(client->GetNextPacketSize(&available));
+            }
         } catch (HRESULT hr) {
             if (configure.set() || changed.set()) return true;
             if (!process || hr == AUDCLNT_E_DEVICE_INVALIDATED ||
@@ -672,7 +937,23 @@ struct NativeAudio::Impl {
         }
         if (configure.set() || changed.set()) return true;
         bool silenceFailed = false;
-        if (phone && process) {
+        auto& level = guard.level;
+        const auto publish = [&](int previous, bool opening) {
+            // Do not overwrite a phone/host command which arrived during COM I/O.
+            if (requestedLevel.compare_exchange_strong(previous, level.current))
+                volumeChanged(VolumeRoute::percent(level.current), VolumeRoute::muted(level.current), opening);
+        };
+        if (follow) {
+            guard.listen(device.Get(), true);
+            if (configure.set() || changed.set()) return true;
+            level.begin(initial, phone);
+            if (configure.set() || changed.set()) return true;
+            // Do not build a capture backlog during endpoint registration or muting.
+            stream.start();
+            UINT32 available = 0;
+            check(client->GetNextPacketSize(&available));
+            linked.store(true);
+        } else if (phone && process) {
             try { guard.silence(device.Get(), configure); }
             catch (HRESULT) { silenceFailed = true; }
         }
@@ -682,27 +963,36 @@ struct NativeAudio::Impl {
             status("phone", L"手机可播放。Windows 仍在使用 VB-CABLE，请选择要同时播放的耳机或扬声器。");
         else if (phone && !process) status("both", L"当前系统无法单独转发手机声音，已改用电脑和手机同时播放。");
         else if (silenceFailed) status("both", L"无法临时静音，电脑和手机将同时播放。");
-        else if (system) status("system", cable == Cable::multi
-            ? L"已选 CABLE In 16 Ch，等待声音。请将播放应用的输出设为系统默认。"
-            : L"已选 VB-Audio 扬声器，等待声音。请将播放应用的输出设为系统默认。");
+        else if (system) status("system");
         else status(key);
+        if (follow) publish(initial, true);
+        if (outputChanged) outputChanged();
 
         Packet packet;
-        bool waitingForSound = system;
         const Send forward = [&](const uint8_t* data, size_t n) {
             if (configure.set() || changed.set()) return true;
-            if (waitingForSound && std::any_of(data, data + n, [](uint8_t x) { return x != 0; })) {
-                waitingForSound = false;
-                status("system");
-            }
             try { return send(data, n); } catch (...) { return false; }
         };
-        Framer output{forward, native};
+        Framer output{forward, native, &endBurst};
+        struct EndOnSwitch {
+            EndBurst& finish;
+            ~EndOnSwitch() { if (finish) try { finish(); } catch (...) {} }
+        } endOnSwitch{endBurst};
         while (true) {
-            const DWORD signalled = WaitForMultipleObjects(3, waits, FALSE, output.waitTime());
+            const DWORD signalled = WaitForMultipleObjects(5, waits, FALSE, output.waitTime());
             if (signalled == WAIT_OBJECT_0 || signalled == WAIT_OBJECT_0 + 1) return true;
-            require(signalled == WAIT_OBJECT_0 + 2 || signalled == WAIT_TIMEOUT);
-            while (packet.read(client.Get())) {
+            if (signalled == WAIT_OBJECT_0 + 2) {
+                if (follow) level.apply(requestedLevel.load());
+                else if (canLink) return true; // First phone report arrived after capture started.
+                continue;
+            }
+            if (signalled == WAIT_OBJECT_0 + 3) {
+                const int previous = level.current;
+                if (follow && level.external()) publish(previous, false);
+                continue;
+            }
+            require(signalled == WAIT_OBJECT_0 + 4 || signalled == WAIT_TIMEOUT);
+            while (packet.read(client.Get(), stream.floating)) {
                 if (!output.feed(packet)) return false;
                 if (configure.set() || changed.set()) return true;
             }
@@ -718,30 +1008,62 @@ struct NativeAudio::Impl {
         }
         DWORD retry = 200;
         bool manual = false, endpointOnly = false;
+        std::unique_ptr<PhoneOutput> phoneOutput;
+        std::unique_ptr<OutputLease> computerOutput;
+        bool followSelection = false;
         while (true) {
             std::string key;
-            bool switchOutput = false;
+            bool switchOutput = false, choose = false, followPC = false;
             {
                 std::lock_guard<std::mutex> lock(state);
                 if (stopped) return;
                 if (configure.set()) {
                     switchOutput = ready;
+                    choose = std::exchange(chooseOutput,false);
                     configure.reset();
                     retry = 200;
                     manual = false;
                 }
                 key = ready ? requested : "pc";
+                followPC = ready && key == "pc" && native && !microphone && requestedLevel.load() >= 0;
             }
+            // Pin the default once per explicit request. Once Windows selects
+            // another device, wait for the next device event without recording it.
+            if (key != "phone" && key != "system" && (!followPC || switchOutput)) {
+                bool pausedByUser = false;
+                if (followSelection && !choose && !switchOutput) {
+                    try {
+                        auto d = defaultOutput(devices().Get());
+                        pausedByUser = !playbackCable(cableType(d.Get()));
+                    } catch (...) { pausedByUser = true; }
+                }
+                phoneOutput.reset();
+                followSelection = pausedByUser;
+            }
+            if (switchOutput && (key == "phone" || key == "system")) computerOutput.reset();
+            if (switchOutput && key == "phone" && !microphone && native && requestedLevel.load() >= 0 &&
+                (choose || !followSelection)) {
+                try {
+                    phoneOutput.reset();
+                    auto candidate = std::make_unique<PhoneOutput>();
+                    if (candidate->select()) {
+                        phoneOutput = std::move(candidate);
+                        followSelection = true;
+                    } else followSelection = false;
+                } catch (...) { followSelection = false; }
+            }
+            if (key == "phone" && followSelection) key = "system";
             // Never force a new selection in response to a device notification.
             // The PC-only mode also needs a real endpoint, even without capture.
-            if (switchOutput && outputLease) {
+            if (switchOutput && !microphone && (key == "both" || key == "pc")) {
                 try {
-                    if (key == "system" && !microphone) outputLease->restore();
-                    else if (key == "both" || key == "pc") outputLease->borrow(false);
+                    if (!computerOutput) computerOutput=std::make_unique<OutputLease>();
+                    computerOutput->borrow(false);
                 } catch (...) {
                     // Verify the actual endpoint below and report an actionable fallback.
                 }
             }
+            if (followPC) key = "system";
             if (key == "pc") {
                 bool cable = false;
                 if (switchOutput) {
@@ -754,7 +1076,9 @@ struct NativeAudio::Impl {
             }
             const auto began = Clock::now();
             try {
-                if (!capture(key, manual, endpointOnly)) {
+                if (key == "system" && !phoneOutput) phoneOutput = std::make_unique<PhoneOutput>();
+                if (!capture(key, manual, endpointOnly, phoneOutput.get(), followPC && switchOutput)) {
+                    phoneOutput.reset();
                     status("pc", L"手机音频发送中断，已恢复电脑声音。");
                     WaitForSingleObject(configure.h, INFINITE);
                     continue;
@@ -764,6 +1088,12 @@ struct NativeAudio::Impl {
                 WaitForSingleObject(configure.h, 100); // Coalesce format/device notifications.
             } catch (...) {
                 if (configure.set()) continue;
+                if (phoneOutput && key == "system" && followSelection) {
+                    phoneOutput.reset();
+                    followSelection = false;
+                    status("pc", L"手机独立输出不可用，正在恢复电脑输出。");
+                    continue;
+                }
                 if (key == "system")
                     status("pc", L"无法读取 VB-CABLE，正在重试。请将其格式设为双声道 48 kHz，或选择 VB-Audio 扬声器。");
                 else status("pc", L"播放设备不可用，正在自动恢复。");
@@ -903,6 +1233,9 @@ struct NativeAudio::Impl {
             outputLease.reset();
         }
         send = {};
+        volumeChanged = {};
+        endBurst = {};
+        outputChanged = {};
         {
             std::lock_guard<std::mutex> lock(input);
             queued = head = 0;
@@ -912,6 +1245,7 @@ struct NativeAudio::Impl {
         std::lock_guard<std::mutex> lock(state);
         meter.store(false);
         actual = "pc";
+        deviceName.clear();
         manualOutput = false;
         micError.clear();
         playbackError.clear();
@@ -919,15 +1253,17 @@ struct NativeAudio::Impl {
 };
 
 NativeAudio::NativeAudio() : p(std::make_unique<Impl>()) {
-    require(p->configure.h && p->endMic.h && p->micReady.h && p->micWake.h);
+    require(p->configure.h && p->endMic.h && p->micReady.h && p->micWake.h && p->volumeWake.h);
 }
 
 NativeAudio::~NativeAudio() { stop(); }
 
-void NativeAudio::start(bool speaker, bool mic, bool native, Send send) {
+void NativeAudio::start(bool speaker, bool mic, bool native, Send send,
+                        VolumeChanged changed, int initialPercent, bool initialMuted,
+                        EndBurst endBurst, OutputChanged outputChanged) {
     std::lock_guard<std::mutex> lifecycle(p->lifecycle);
-    p->shutdown(p->stopped && (speaker || mic));
-    if (!p->outputLease && (speaker || mic)) {
+    p->shutdown(p->stopped && mic);
+    if (!p->outputLease && mic) {
         try {
             Apartment apartment;
             check(apartment.hr);
@@ -941,13 +1277,19 @@ void NativeAudio::start(bool speaker, bool mic, bool native, Send send) {
         p->configure.reset();
         p->micReady.reset();
         p->micWake.reset();
+        p->volumeWake.reset();
         p->endMic.reset();
         p->speaker = speaker && bool(send);
         p->microphone = mic;
         p->native = native;
         p->send = std::move(send);
+        p->volumeChanged = std::move(changed);
+        p->endBurst = std::move(endBurst);
+        p->outputChanged = std::move(outputChanged);
+        p->requestedLevel.store(initialPercent < 0 ? -1 : VolumeRoute::encode(initialPercent, initialMuted));
         p->requested = "phone";
         p->ready = false;
+        p->chooseOutput = false;
         p->meter.store(mic);
         p->stopped = false;
     }
@@ -980,14 +1322,23 @@ void NativeAudio::start(bool speaker, bool mic, bool native, Send send) {
     }
 }
 
-void NativeAudio::route(std::string key, bool ready) {
+void NativeAudio::route(std::string key, bool ready, bool explicitChoice) {
     if (key != "phone" && key != "both" && key != "pc" && key != "system") key = "pc";
     std::lock_guard<std::mutex> lock(p->state);
-    if (p->stopped || !p->speaker || (p->requested == key && p->ready == ready)) return;
+    if (p->stopped || !p->speaker || (!explicitChoice && p->requested == key && p->ready == ready)) return;
+    p->chooseOutput = p->chooseOutput || explicitChoice || p->requested != key;
     p->requested = std::move(key);
     p->ready = ready;
     p->configure.signal();
 }
+
+void NativeAudio::volume(int percent, bool muted) {
+    if (percent < 0) return;
+    const int value = VolumeRoute::encode(percent, muted);
+    if (p->requestedLevel.exchange(value) != value) p->volumeWake.signal();
+}
+
+bool NativeAudio::volumeLinked() const { return p->linked.load(); }
 
 void NativeAudio::receive(const uint8_t* data, size_t size) {
     if (!data || size != 2 * frames || p->meter.load()) return;
@@ -1039,13 +1390,31 @@ std::string NativeAudio::current() const {
     return p->actual;
 }
 
-bool NativeAudio::cable(bool& micAvailable) {
+std::wstring NativeAudio::outputName() const {
+    std::lock_guard<std::mutex> lock(p->state);
+    return p->deviceName;
+}
+
+bool NativeAudio::cable(bool& micAvailable, std::wstring* label) {
     micAvailable = false;
+    if (label) label->clear();
     try {
         Apartment apartment;
         if (apartment.hr != RPC_E_CHANGED_MODE) check(apartment.hr);
         bool playback = false;
-        micAvailable = bool(findCable(devices().Get(), &playback));
+        auto cable = findCable(devices().Get(), &playback);
+        micAvailable = bool(cable);
+        if (label && cable) {
+            ComPtr<IPropertyStore> properties;
+            PROPVARIANT v{};
+            if (SUCCEEDED(cable->OpenPropertyStore(STGM_READ,&properties)) &&
+                SUCCEEDED(properties->GetValue(PKEY_Device_DeviceDesc,&v)) && v.vt==VT_LPWSTR && v.pwszVal) {
+                size_t length = wcsnlen_s(v.pwszVal,41);
+                if (length && length<=40 && !wcspbrk(v.pwszVal,L"\n\r\t<>"))
+                    label->assign(v.pwszVal,length);
+            }
+            PropVariantClear(&v);
+        }
         return playback;
     } catch (...) {
         return false;

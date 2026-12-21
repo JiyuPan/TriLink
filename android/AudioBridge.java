@@ -2,6 +2,7 @@ package io.trilink.usb;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -11,6 +12,7 @@ import android.media.MediaRecorder.AudioSource;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AudioEffect;
 import android.media.audiofx.NoiseSuppressor;
+import android.os.Build;
 import android.os.Process;
 import android.os.SystemClock;
 
@@ -22,10 +24,13 @@ import java.util.ArrayDeque;
 import java.util.function.Consumer;
 
 /** Little-endian PCM16. The two directions have independent lifetimes and blocking I/O. */
-final class AudioBridge implements AutoCloseable {
+final class AudioBridge implements AutoCloseable, PlaybackLevel.Output {
     private static final int RATE = 48000, FRAMES = 480, MONO = FRAMES * 2, STEREO = FRAMES * 4;
     private static final int MUSIC = AudioManager.STREAM_MUSIC;
     private final AudioManager manager;
+    private final PlaybackLevel level;
+    private int deviceType; // guarded by level
+    private String volumeNotice = "";
     private final LocalSocket socket;
     private final Consumer<String> status;
     private final boolean speaker, mic, stable, aec, meterOnly;
@@ -39,15 +44,17 @@ final class AudioBridge implements AutoCloseable {
     private volatile long played;
     private int peak; // guarded by input
     private boolean acceptAudio = true, flush; // guarded by queue
+    private long stopAt = -1; // guarded by queue; idle (-1), receiving (0), or stop deadline
     private int queuedBytes, overruns;
     private long lostSamples;
 
-    AudioBridge(Context ctx, LocalSocket socket, JSONObject config, Consumer<String> status, boolean playback) {
+    AudioBridge(Context ctx, LocalSocket socket, JSONObject config, Consumer<String> status, PlaybackLevel level) {
         manager = ctx.getSystemService(AudioManager.class);
         this.socket = socket;
         this.status = status;
-        speaker = playback;
-        mic = !playback;
+        this.level = level;
+        speaker = level != null;
+        mic = !speaker;
         aec = config.optBoolean("aec");
         stable = config.optBoolean("stable", true);
         meterOnly = mic && config.optBoolean("meterOnly");
@@ -72,16 +79,43 @@ final class AudioBridge implements AutoCloseable {
         catch (SecurityException ignored) {} // Default priority remains usable on restricted devices.
     }
 
-    // Only an explicit host action changes STREAM_MUSIC. Never force it on reconnect.
-    void systemVolume(int value) {
-        if (closed || !speaker || value < 0 || value > 100) return;
+    @Override public int maximum() { return manager.getStreamMaxVolume(MUSIC); }
+    @Override public int index() { return manager.getStreamVolume(MUSIC); }
+    @Override public int route() {
+        AudioTrack t = track;
+        if (t == null) return 0;
         try {
-            int target = (manager.getStreamMaxVolume(MUSIC) * value + 50) / 100;
-            if (!manager.isVolumeFixed()) manager.setStreamVolume(MUSIC, target, 0);
-            if (manager.getStreamVolume(MUSIC) != target)
-                status.accept("手机系统限制了媒体音量，已保留实际音量");
-        } catch (RuntimeException e) {
-            status.accept("手机系统不允许调整媒体音量");
+            AudioDeviceInfo device = t.getRoutedDevice();
+            if (device == null) return 0;
+            deviceType = device.getType();
+            return device.getId();
+        } catch (RuntimeException ignored) { return 0; }
+    }
+    @Override public float db(int step) {
+        if (Build.VERSION.SDK_INT >= 28 && deviceType != 0) {
+            try { return manager.getStreamVolumeDb(MUSIC, step, deviceType); }
+            catch (RuntimeException ignored) {} // No volume curve for this output.
+        }
+        return Float.NaN;
+    }
+    @Override public void setIndex(int step) {
+        if (!manager.isVolumeFixed()) manager.setStreamVolume(MUSIC, step, 0);
+    }
+    @Override public void setScale(float value) {
+        AudioTrack t = track;
+        // Commands arriving during startup are applied by attach() before the first frame.
+        if (t != null && t.setVolume(value) != AudioTrack.SUCCESS) throw new IllegalStateException();
+    }
+
+    // Only an explicit host action changes STREAM_MUSIC. Never force it on reconnect.
+    void systemVolume(int value, boolean silence) {
+        if (closed || !speaker || blocked) return;
+        synchronized (level) {
+            try {
+                volumeNotice = level.apply(this, value, silence) ? "" : "手机系统限制了媒体音量，已保留实际音量";
+            } catch (RuntimeException e) {
+                volumeNotice = "手机系统不允许调整媒体音量";
+            }
         }
     }
 
@@ -100,6 +134,7 @@ final class AudioBridge implements AutoCloseable {
             if (!acceptAudio) {
                 queue.clear();
                 queuedBytes = 0;
+                stopAt = -1;
                 flush = true;
             }
             queue.notifyAll();
@@ -110,11 +145,22 @@ final class AudioBridge implements AutoCloseable {
 
     // The transport transfers ownership. Keep whole 5 or 10 ms blocks, never block USB on audio I/O.
     void receive(byte[] packet) {
-        if (packet == null) return;
+        if (!speaker || packet == null || packet.length == 0 || packet[0] != 5) return;
         int size = packet.length - 1;
-        if (!speaker || (size != STEREO && size != STEREO / 2) || packet[0] != 5) return;
+        if (size != 0 && size != STEREO && size != STEREO / 2) return;
         synchronized (queue) {
             if (closed || blocked || !acceptAudio) return;
+            // A lone [5] ends the current burst. Let queued PCM finish; if more
+            // arrives before the queue drains, keep playing without a restart.
+            if (size == 0) {
+                if (stopAt == 0) {
+                    // Coalesce an immediate restart in the same USB burst.
+                    stopAt = SystemClock.elapsedRealtime() + 5;
+                    queue.notify();
+                }
+                return;
+            }
+            stopAt = 0;
             if (queuedBytes + size > (stable ? 16 : 10) * STEREO) {
                 overruns++;
                 while (queuedBytes > (stable ? 6 : 3) * STEREO) {
@@ -125,7 +171,7 @@ final class AudioBridge implements AutoCloseable {
             }
             queue.addLast(packet);
             queuedBytes += size;
-            queue.notifyAll();
+            queue.notify();
         }
     }
 
@@ -148,8 +194,11 @@ final class AudioBridge implements AutoCloseable {
                     .setAudioFormat(format(AudioFormat.CHANNEL_OUT_STEREO))
                     .setBufferSizeInBytes(Math.max(min, 2 * STEREO))
                     .setTransferMode(AudioTrack.MODE_STREAM).build();
-            if (closed) return;
-            track = t;
+            synchronized (level) {
+                if (closed) return;
+                track = t;
+                level.attach(this);
+            }
             focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(attrs).setAcceptsDelayedFocusGain(true).setWillPauseWhenDucked(true)
                     .setOnAudioFocusChangeListener(this::focusChanged).build();
@@ -161,6 +210,7 @@ final class AudioBridge implements AutoCloseable {
                     acceptAudio = false;
                     queue.clear();
                     queuedBytes = 0;
+                    stopAt = -1;
                 }
             }
             drain(t);
@@ -170,7 +220,7 @@ final class AudioBridge implements AutoCloseable {
                 status.accept("无法播放电脑声音，请检查手机媒体输出和音频占用后重新连接");
             }
         } finally {
-            track = null;
+            synchronized (level) { track = null; }
             if (t != null) t.release();
             if (focus != null) {
                 try { manager.abandonAudioFocusRequest(focus); } catch (RuntimeException ignored) {}
@@ -190,13 +240,20 @@ final class AudioBridge implements AutoCloseable {
             int depth;
             boolean discard;
             synchronized (queue) {
-                // Sleep indefinitely while idle. Bound the pre-roll for short notification sounds.
-                if (playing && queue.isEmpty() && !flush && !closed) queue.wait(180);
+                // Keep the old starvation timeout for hosts without an end marker.
+                if (playing && queue.isEmpty() && !flush && !closed) {
+                    long end = SystemClock.elapsedRealtime() + 180;
+                    while (!closed && !flush && queue.isEmpty()) {
+                        long left = (stopAt == 0 ? end : stopAt) - SystemClock.elapsedRealtime();
+                        if (left <= 0) break;
+                        queue.wait(left);
+                    }
+                }
                 while (!playing && queue.isEmpty() && !flush && !closed) queue.wait();
-                if (!playing && !flush && !closed) {
+                if (!playing && stopAt == 0 && !flush && !closed) {
                     long end = SystemClock.elapsedRealtime() + (stable ? 100 : 50);
                     long left;
-                    while (!closed && !flush && queuedBytes < prefill
+                    while (!closed && !flush && stopAt == 0 && queuedBytes < prefill
                             && (left = end - SystemClock.elapsedRealtime()) > 0) queue.wait(left);
                 }
                 if (closed) return;
@@ -353,10 +410,14 @@ final class AudioBridge implements AutoCloseable {
                 out.put("overruns", overruns).put("lostSamples", lostSamples)
                     .put("blocked", blocked || !acceptAudio || track == null);
             }
-            try {
-                int max = manager.getStreamMaxVolume(MUSIC);
-                if (max > 0) out.put("systemVolume", Math.max(0, Math.min(100,(manager.getStreamVolume(MUSIC) * 100 + max / 2) / max)));
-            } catch (RuntimeException ignored) {} // A route change must not drop the USB connection.
+            synchronized (level) {
+                out.put("speakerMuted", level.muted());
+                if (!volumeNotice.isEmpty() && out.optString("notice").isEmpty()) out.put("notice", volumeNotice);
+                try {
+                    int value = level.read(this);
+                    if (value >= 0) out.put("systemVolume", value);
+                } catch (RuntimeException ignored) {} // A route change must not drop the USB connection.
+            }
         }
     }
 
